@@ -6430,7 +6430,41 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
         } finally { Stop-SnmpTestAgent $agent }
     }
 
-    It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV before completion' {
+    It 'offers both downloads without saving to disk after <ending>' -ForEach @(
+        @{ ending = 'a timed run'; stopRun = $false }
+        @{ ending = 'Stop'; stopRun = $true }
+    ) {
+        $a = Get-WebTestPort
+        $b = Get-WebTestPort
+        $other = Start-ThreadJob { param($manifest,$a,$b)
+            Import-Module $manifest
+            Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 20
+        } -ArgumentList $manifest,$a,$b
+        try {
+            [void]$observed.Remove('bandwidth')
+            $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
+            if (!$stopRun) { $arguments.Duration = 8 }
+            Send-WebToolRequest 'bandwidth/start' $arguments
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count }
+            $live.plot | Should -BeNullOrEmpty
+            $live.files.Count | Should -Be 0
+            $status = if ($stopRun) { 'Stopped' } else { 'Completed' }
+            if ($stopRun) { Send-WebToolRequest 'bandwidth/stop' @{} }
+            $done = Wait-WebTool bandwidth {param($r) $r.status -eq $status}
+            $done.rows[0].InAvgBps | Should -BeGreaterThan 0
+            $done.plot | Should -BeNullOrEmpty
+            $done.files | Should -Contain 'plot.svg'
+            $done.files | Should -Contain 'samples.csv'
+            $svg = [xml]$http.GetStringAsync("$base/recordings/$($done.id)/plot.svg").GetAwaiter().GetResult()
+            $svg.DocumentElement.LocalName | Should -Be 'svg'
+            $svg.SelectSingleNode('//*[@id="bwtest-data"]').InnerText | Should -Match ([regex]::Escape("127.0.0.1:$b"))
+            $csv = $http.GetStringAsync("$base/recordings/$($done.id)/samples.csv").GetAwaiter().GetResult() | ConvertFrom-Csv
+            $csv.Where({ [double]$_.InBpsAvg -gt 0 }).Count | Should -BeGreaterThan 0
+            Get-ChildItem -LiteralPath $TestDrive -Filter 'bwtest-*' | Should -BeNullOrEmpty
+        } finally { Stop-Job $other; Remove-Job $other -Force }
+    }
+
+    It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV when saving is enabled' {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
         $other = Start-ThreadJob { param($manifest,$a,$b)
@@ -6438,7 +6472,8 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
             Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 25
         } -ArgumentList $manifest,$a,$b
         try {
-            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18 }
+            [void]$observed.Remove('bandwidth')
+            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
             $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count }
             $live.rows.Count | Should -Be 0
             $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
@@ -6450,6 +6485,10 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
             $csv | Should -Match 'InBpsAvg'
             $done = Wait-WebTool bandwidth {param($r) $r.status -eq 'Completed'}
             $done.rows[0].InAvgBps | Should -BeGreaterThan 0
+            $folder = Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'bwtest-*'
+            $folder.Count | Should -Be 1
+            Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'plot.svg'
+            Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'samples.csv'
         } finally { Stop-Job $other; Remove-Job $other -Force }
     }
 }
