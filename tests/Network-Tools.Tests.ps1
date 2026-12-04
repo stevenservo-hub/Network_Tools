@@ -6982,6 +6982,53 @@ Describe 'DNS client' -Tag 'Dns' {
         $answer.Where({ $_.Text -eq 'v=spf10 -all' }).TxtKind | Should -Be 'Other TXT'
     }
 
+    It 'labels <Label> verification token <Text>' -ForEach @(
+        @{ Text='1password-site-verification=FIXTURE0TOKEN'; Label='1Password' }
+        @{ Text='airalo-domain-verification=fixture'; Label='Airalo' }
+        @{ Text='airtable-verification=00000000000000000000000000000000'; Label='Airtable' }
+        @{ Text='anthropic-domain-verification-abc123=fixture'; Label='Anthropic' }
+        @{ Text='autodesk-domain-verification=fixture'; Label='Autodesk' }
+        @{ Text='box-domain-verification=00000000'; Label='Box' }
+        @{ Text='calendly-site-verification=fixture'; Label='Calendly' }
+        @{ Text='canva-site-verification=fixture'; Label='Canva' }
+        @{ Text='d365mktkey=fixture'; Label='Dynamics 365 Marketing' }
+        @{ Text='docker-verification=00000000-0000-4000-8000-000000000000'; Label='Docker' }
+        @{ Text='dropbox-domain-verification=fixture'; Label='Dropbox' }
+        @{ Text='figma-domain-verification=00000000-1700000000'; Label='Figma' }
+        @{ Text='google-gws-recovery-domain-verification=00000000'; Label='Google Workspace recovery' }
+        @{ Text='hcp-domain-verification=00000000'; Label='HashiCorp Cloud Platform' }
+        @{ Text='hibp-verify=dweb_fixture'; Label='Have I Been Pwned' }
+        @{ Text='hpe-greenlake-domain-verification=00000000'; Label='HPE GreenLake' }
+        @{ Text='jamf-site-verification=fixture'; Label='Jamf' }
+        @{ Text='linear-domain-verification=fixture'; Label='Linear' }
+        @{ Text='liveramp-site-verification=fixture'; Label='LiveRamp' }
+        @{ Text='ms-domain-verification=00000000-0000-4000-8000-000000000000'; Label='Microsoft' }
+        @{ Text='miro-verification=00000000'; Label='Miro' }
+        @{ Text='mixpanel-domain-verify=00000000-0000-4000-8000-000000000000'; Label='Mixpanel' }
+        @{ Text='mongodb-site-verification=fixture'; Label='MongoDB' }
+        @{ Text='notion-domain-verification=fixture'; Label='Notion' }
+        @{ Text='parsec-domain-verification=td_fixture'; Label='Parsec' }
+        @{ Text='pax8-verification=00000000-0000-4000-8000-000000000000'; Label='Pax8' }
+        @{ Text='postman-domain-verification=00000000'; Label='Postman' }
+        @{ Text='pylon-domain-verification-abc123=fixture'; Label='Pylon' }
+        @{ Text='sitecore-domain-verification=00000000'; Label='Sitecore' }
+        @{ Text='smartsheet-site-validation=fixture'; Label='Smartsheet' }
+        @{ Text='synthreo-domain-verification=fixture'; Label='Synthreo' }
+        @{ Text='TAILSCALE-Fixture0Token'; Label='Tailscale' }
+        @{ Text='twilio-domain-verification=00000000'; Label='Twilio' }
+        @{ Text='uber-domain-verification=00000000-0000-4000-8000-000000000000'; Label='Uber' }
+        @{ Text='workplace-domain-verification=fixture'; Label='Meta Workplace' }
+        @{ Text='wrike-verification=fixture'; Label='Wrike' }
+        @{ Text='ZOOM_verify_Fixture0Token'; Label='Zoom' }
+        @{ Text='v=MCPv1; k=ed25519; p=Fixture0Key'; Label='MCP Registry' }
+) {
+        $answer = (Invoke-DnsQuery vendors.example.test TXT -Server $dnsEndpoint -AsObject).Queries[0].Responses[0].Answer
+        $record = $answer.Where({ $_.Text -ceq $Text })
+        $record.Count | Should -Be 1
+        $record[0].TxtKind | Should -Be 'Domain verification'
+        $record[0].TxtLabel | Should -Be $Label
+    }
+
     It 'recognizes <Kind> TXT at <Owner>' -ForEach @(
         @{ Owner='s1._domainkey.example.test'; Kind='DKIM'; Label=$null }
         @{ Owner='_mta-sts.example.test'; Kind='MTA-STS'; Label=$null }

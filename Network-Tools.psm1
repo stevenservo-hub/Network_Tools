@@ -17288,6 +17288,45 @@ $script:DnsTxtVerificationProviders = @{
     'stripe-verification' = 'Stripe'
     'zoom-domain-verification' = 'Zoom'
     'zoom_verify' = 'Zoom'
+    '1password-site-verification' = '1Password'
+    'airalo-domain-verification' = 'Airalo'
+    'airtable-verification' = 'Airtable'
+    'autodesk-domain-verification' = 'Autodesk'
+    'box-domain-verification' = 'Box'
+    'calendly-site-verification' = 'Calendly'
+    'canva-site-verification' = 'Canva'
+    'd365mktkey' = 'Dynamics 365 Marketing'
+    'docker-verification' = 'Docker'
+    'dropbox-domain-verification' = 'Dropbox'
+    'figma-domain-verification' = 'Figma'
+    'google-gws-recovery-domain-verification' = 'Google Workspace recovery'
+    'hcp-domain-verification' = 'HashiCorp Cloud Platform'
+    'hibp-verify' = 'Have I Been Pwned'
+    'hpe-greenlake-domain-verification' = 'HPE GreenLake'
+    'jamf-site-verification' = 'Jamf'
+    'linear-domain-verification' = 'Linear'
+    'liveramp-site-verification' = 'LiveRamp'
+    'ms-domain-verification' = 'Microsoft'
+    'miro-verification' = 'Miro'
+    'mixpanel-domain-verify' = 'Mixpanel'
+    'mongodb-site-verification' = 'MongoDB'
+    'notion-domain-verification' = 'Notion'
+    'parsec-domain-verification' = 'Parsec'
+    'pax8-verification' = 'Pax8'
+    'postman-domain-verification' = 'Postman'
+    'sitecore-domain-verification' = 'Sitecore'
+    'smartsheet-site-validation' = 'Smartsheet'
+    'synthreo-domain-verification' = 'Synthreo'
+    'twilio-domain-verification' = 'Twilio'
+    'uber-domain-verification' = 'Uber'
+    'workplace-domain-verification' = 'Meta Workplace'
+    'wrike-verification' = 'Wrike'
+}
+
+# Providers that append an account-specific suffix to the TXT name, such as anthropic-domain-verification-abc123=token.
+$script:DnsTxtSuffixedVerificationProviders = @{
+    'anthropic-domain-verification' = 'Anthropic'
+    'pylon-domain-verification' = 'Pylon'
 }
 
 function Set-DnsTxtClassification {
@@ -17315,6 +17354,12 @@ function Set-DnsTxtClassification {
     $provider = if ($value -match '\S') { $script:DnsTxtVerificationProviders[$key] }
     if (!$provider) {
         if ($key -eq 'MS' -and $value -match '^ms\d+$') { $provider = 'Microsoft 365' }
+        elseif ($value -match '\S' -and $key -match '^(?<base>[a-z0-9-]+)-[a-z0-9]+$' -and $script:DnsTxtSuffixedVerificationProviders[$Matches.base]) {
+            $provider = $script:DnsTxtSuffixedVerificationProviders[$Matches.base]
+        }
+        elseif ($text -cmatch '^ZOOM_verify_[A-Za-z0-9_-]+$') { $provider = 'Zoom' }
+        elseif ($text -match '^tailscale-[A-Za-z0-9]+$') { $provider = 'Tailscale' }
+        elseif ($text -match '^v=MCPv1(?:;|$)') { $provider = 'MCP Registry' }
         elseif (($owners -match '^_acme-challenge\.') -and $text -cmatch '^[A-Za-z0-9_-]{43}$') { $provider = 'ACME DNS-01' }
         elseif ($owners -match '^_github-pages-challenge-[^.]+\.') { $provider = 'GitHub Pages' }
         elseif ($owners -match '^_github-challenge-[^.]+\.') { $provider = 'GitHub' }
