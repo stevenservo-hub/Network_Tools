@@ -4,7 +4,7 @@ Network Tools is a PowerShell 7 module for everyday network checks and lab tasks
 
 ## Commands
 
-The module exports nine commands. Eight are network tools; the ninth starts a browser UI for those eight.
+The module exports ten commands. Nine are network tools; the tenth starts a browser UI for those nine.
 
 | Command | Alias | Group | What it does | Guide |
 |---|---|---|---|---|
@@ -12,11 +12,12 @@ The module exports nine commands. Eight are network tools; the ninth starts a br
 | `Invoke-BandwidthMonitor` | `Invoke-BwMon` | Measure | Live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device. | [Bandwidth monitor](tools/invoke-bandwidthmonitor.md) |
 | `Get-SnmpInterface` | | Measure | Reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates. | [SNMP interfaces](tools/get-snmpinterface.md) |
 | `Invoke-NetworkScan` | | Discover | Parallel ping sweep that returns each host's IP address, MAC address, latency, and optional hostname and MAC vendor as soon as it is discovered. | [Network scan](tools/invoke-networkscan.md) |
+| `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |
 | `Test-TcpPort` | | Discover | Tests TCP connectivity to one or more ports with timeout and latency details. | [TCP ports](tools/test-tcpport.md) |
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
-| `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the eight tools above. | [Web UI](web-ui.md) |
+| `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the nine tools above. | [Web UI](web-ui.md) |
 
 The groups match the sections of the web UI's tool menu.
 

@@ -1,15 +1,19 @@
 @{
     RootModule = 'Network-Tools.psm1'
-    ModuleVersion = '1.0.0'
+    ModuleVersion = '1.1.0'
     GUID = 'f8fceb5b-c4b5-4702-b622-08561fcb6b39'
-    Author = 'Network Engineering Tools'
+    Author = 'Network Engineering Tools, Ryan Gubele'
     CompanyName = 'Community'
     Description = @'
-Network Tools 1.0 is a PowerShell 7 toolkit for network engineers on Windows and Linux.
+Network Tools 1.1 is a PowerShell 7 toolkit for network engineers on Windows and Linux.
 
-Monitor network devices with Invoke-BandwidthMonitor (Invoke-BwMon), a live SNMP interface dashboard with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
+Measure peer-to-peer network bandwidth with Invoke-BandwidthTest (Invoke-BWTest), including bidirectional TCP or UDP throughput, packet loss, round-trip time, jitter, and optional SVG and CSV recordings. Thank you to Ryan Gubele (https://github.com/ryangubele) for writing the network bandwidth test.
+
+Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
 
 Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast traffic with Send-Stimulus.
+
+Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
 '@
     PowerShellVersion = '7.0'
 
@@ -22,7 +26,8 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
         'Get-SnmpInterface',
         'Invoke-BandwidthMonitor',
         'Invoke-BandwidthTest',
-        'Start-NetworkToolsWebUI'
+        'Start-NetworkToolsWebUI',
+        'Invoke-DnsQuery'
     )
 
     AliasesToExport = @(
@@ -39,8 +44,9 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
     VariablesToExport = '*'
     PrivateData = @{
         PSData = @{
-            Tags = @('Networking', 'NetworkEngineering', 'NetworkTools', 'CIDR', 'Ping', 'Discovery', 'TCP', 'MAC', 'OUI', 'SNMP', 'Bandwidth', 'PowerShell')
+            Tags = @('Networking', 'NetworkEngineering', 'NetworkTools', 'CIDR', 'Ping', 'Discovery', 'TCP', 'MAC', 'OUI', 'SNMP', 'DNS', 'Bandwidth', 'PowerShell')
             LicenseUri = 'https://opensource.org/licenses/MIT'
+            ReleaseNotes = 'Adds peer bandwidth testing with Invoke-BandwidthTest, written by Ryan Gubele.'
         }
     }
 }

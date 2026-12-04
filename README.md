@@ -1,6 +1,6 @@
 # Network Tools
 
-A PowerShell 7 module for everyday network checks and lab tasks, on Windows and Linux. It includes SNMP bandwidth and error monitoring, peer bandwidth testing, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI for all of them.
+A PowerShell 7 module for everyday network checks and lab tasks, on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, DNS queries, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI for all of them.
 
 ## Quick start
 
@@ -19,12 +19,18 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Setup](docs/setup.md) | Requirements, installation, importing the module, launching the web UI |
 | [Web UI](docs/web-ui.md) | `Start-NetworkToolsWebUI` |
 | [Bandwidth test](docs/tools/invoke-bandwidthtest.md) | `Invoke-BandwidthTest` (`Invoke-BWTest`) |
+| [Bandwidth test interoperability](docs/bandwidth-test-interoperability.md) | iperf3, iperf2, and MikroTik btest |
 | [Bandwidth monitor](docs/tools/invoke-bandwidthmonitor.md) | `Invoke-BandwidthMonitor` (`Invoke-BwMon`) |
 | [SNMP interfaces](docs/tools/get-snmpinterface.md) | `Get-SnmpInterface` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
+| [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
 | [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |
 | [CI and testing](docs/ci-and-testing.md) | Pester suite, test helpers, and GitHub Actions workflows |
 | [Contributing](docs/contributing.md) | Development workflow, pull requests, maintenance scripts |
+
+## Credits
+
+Thank you to [Ryan Gubele](https://github.com/ryangubele) for writing the network bandwidth test, `Invoke-BandwidthTest`.

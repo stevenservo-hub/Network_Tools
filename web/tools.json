@@ -1,5 +1,18 @@
 {
   "fields": {
+    "Name": {"label": "DNS name or PTR address", "type": "text", "placeholder": "example.org"},
+    "Type": {
+      "label": "Record type", "type": "select", "defaultLabel": "Common records",
+      "options": ["A", "AAAA", "MX", "NS", "TXT", "SPF", "DKIM", "DMARC", "SRV", "CNAME", "PTR", "SOA", "CAA", "HTTPS", "SVCB", "NAPTR", "SSHFP", "TLSA", "URI", "DS", "DNSKEY", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "ANY"]
+    },
+    "Selector": {"label": "DKIM selector", "type": "text", "placeholder": "selector1"},
+    "Service": {"label": "SRV service", "type": "text", "placeholder": "sip, or enter the full DNS name"},
+    "Protocol": {"label": "SRV protocol", "type": "text", "placeholder": "tcp"},
+    "Server": {"label": "Resolver IPs or DoH URLs", "type": "list", "placeholder": "local, https://dns.google/dns-query"},
+    "LocalOnly": {"label": "Use only local DNS servers", "type": "switch"},
+    "Trace": {"label": "Trace from the root servers", "type": "switch"},
+    "Dnssec": {"label": "Request DNSSEC records", "type": "switch"},
+    "Tcp": {"label": "Use TCP for plain DNS", "type": "switch"},
     "Target": {
       "label": "Subnet or address and mask",
       "type": "text",
@@ -217,6 +230,23 @@
       "label": "Multicast group",
       "type": "text"
     },
+    "Interop": {
+      "label": "Protocol",
+      "type": "select",
+      "options": ["iperf3", "iperf2", "btest"]
+    },
+    "InteropArgs": {
+      "label": "Protocol arguments",
+      "type": "list"
+    },
+    "InteropUsername": {
+      "label": "btest username",
+      "type": "string"
+    },
+    "InteropPassword": {
+      "label": "btest password",
+      "type": "password"
+    },
     "MulticastTtl": {
       "label": "Multicast TTL",
       "type": "number",
@@ -244,6 +274,8 @@
       "group": "Measure",
       "action": "Start test",
       "fields": [
+        "Interop",
+        "InteropArgs",
         "Peer",
         "Duration",
         "Port",
@@ -259,7 +291,9 @@
         "SaveRecordings",
         "Goodput",
         "Multicast",
-        "MulticastTtl"
+        "MulticastTtl",
+        "InteropUsername",
+        "InteropPassword"
       ],
       "required": [],
       "columns": [
@@ -281,9 +315,11 @@
         "InLost",
         "OutLost",
         "InLayer",
-        "OutLayer"
+        "OutLayer",
+        "RemoteSentBytes",
+        "RemoteReceivedBytes"
       ],
-      "advanced": 3
+      "advanced": 5
     },
     {
       "id": "monitor",
@@ -362,6 +398,17 @@
         "InDiscards",
         "OutDiscards"
       ]
+    },
+    {
+      "id": "dns",
+      "title": "DNS client",
+      "command": "Invoke-DnsQuery",
+      "group": "Discover",
+      "action": "Watch query",
+      "fields": ["Name", "Type", "Selector", "Service", "Protocol", "LocalOnly", "Trace", "Dnssec", "Server", "Tcp", "TimeoutMs"],
+      "required": ["Name"],
+      "advanced": 8,
+      "overrides": {"TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000}}
     },
     {
       "id": "scan",

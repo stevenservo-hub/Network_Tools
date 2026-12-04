@@ -4,6 +4,8 @@ Alias: `Invoke-BWTest`
 
 Measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter. The [web UI](../web-ui.md#bandwidth-test) has a browser version.
 
+For tests against iperf3, iperf2, or MikroTik btest peers, see the [bandwidth test interoperability guide](../bandwidth-test-interoperability.md).
+
 ## Running a test
 
 Run `Invoke-BWTest` on both hosts, giving each one the other host's address. Both listen on TCP and UDP port 5301 by default.
@@ -38,6 +40,9 @@ Use `-Streams` for a fixed count. `-MaxStreams` limits all inbound and outbound 
 |---|---|---|---|
 | `-Peer` | string[] | required (peer mode), position 0 | Up to 32 peer names or addresses, optionally with ports. Use `[address]:port` for IPv6. |
 | `-Multicast` | string | required (multicast mode) | UDP multicast group address and optional port. Each participant sends to the group and records traffic from other senders. |
+| `-Interop` | `iperf3`, `iperf2`, `btest` | required (interoperability mode) | Protocol for an interoperable client or server. |
+| `-InteropArgs` | string[] | | Client or server arguments for the selected protocol. |
+| `-InteropCredential` | PSCredential | | Credential for MikroTik btest authentication. |
 | `-Port` | int | `5301` | Local listening port and default destination port. |
 | `-LocalAddress` | string | | Local IP address to bind. In multicast mode it selects the interface. |
 | `-Bandwidth` | rate, e.g. `10M` | | Outbound rate in bits per second per peer. Selects paced TCP by default. With UDP, limits the rate at the configured packet size. |

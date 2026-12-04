@@ -46,7 +46,7 @@ sudo env "PATH=$PATH" pwsh -NoProfile -File tests/bandwidth/Invoke-BandwidthMatr
 
 ## GitHub Actions workflows
 
-Both workflows run on `push` and `pull_request` events.
+Both workflows run on pull requests targeting `main` and can also be started manually.
 
 ### CI (`.github/workflows/ci.yml`)
 
@@ -65,4 +65,5 @@ All jobs run on `ubuntu-latest`.
 |---|---|
 | `controller` | `Test-StreamControllerEstimate.ps1`, then `Compare-StreamController.ps1` against the baseline. |
 | `link-behavior` | `Test-BandwidthLinks.ps1` for the `accounting`, `per-flow`, and `reverse-demand` scenarios (matrix, `fail-fast: false`, 8-minute timeout). |
+| `interoperability` | Runs reference interoperability tests for iperf2, iperf3, and btest (matrix, `fail-fast: false`, 12-minute timeout). See [Bandwidth test interoperability](bandwidth-test-interoperability.md#interoperability-tests). |
 | `bandwidth` | `Invoke-BandwidthMatrix.ps1` with output in the runner's temp directory (8-minute timeout). On failure, the measurements are uploaded as the `bandwidth-smoke` artifact for 3 days. |
