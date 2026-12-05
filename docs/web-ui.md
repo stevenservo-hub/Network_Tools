@@ -1,6 +1,6 @@
 # Web UI
 
-`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the nine network tools.
+`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the ten network tools.
 
 ```powershell
 Import-Module ./Network-Tools.psd1
@@ -19,7 +19,7 @@ Press Ctrl+C in the PowerShell session to stop the server and all of its tools.
 
 ## Using the tools
 
-The tool menu groups the tools as **Measure** (bandwidth test, bandwidth monitor, SNMP interfaces), **Discover** (network scan, DNS client, TCP ports), and **Utilities** (MAC lookup, CIDR calculator, UDP stimulus). Each tool's form fields and result columns are defined in `web/tools.json`.
+The tool menu groups the tools as **Measure** (bandwidth test, bandwidth monitor, SNMP interfaces), **Discover** (network scan, DNS client, DHCP client, TCP ports), and **Utilities** (MAC lookup, CIDR calculator, UDP stimulus). Each tool's form fields and result columns are defined in `web/tools.json`.
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
 
@@ -42,6 +42,10 @@ For iperf3, iperf2, and MikroTik btest peers, select a protocol and enter its ar
 ### DNS client
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
+
+### DHCP client
+
+See [DHCP client](tools/invoke-dhcpclient.md#web-ui) for client tabs, elevation on Windows, and lease release.
 
 ## Security
 
