@@ -23,7 +23,6 @@ const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
     dns:'Enter a name to compare DNS replies.',
-    dnsserver:'Start the server to accept DNS queries.',
     dhcp:'Start a client to see DHCP packets and options.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
@@ -386,7 +385,10 @@ function buildForm(t,slot) {
         update();
     }
     if (t.id === 'dnsserver') {
-        const {Mode,Forwarder,ZoneText} = form.elements;
+        const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
+        const listenerFields = el('div',undefined,'dns-listener-fields');
+        listenerFields.append(...[ListenAddress,Port,Mode,Forwarder].map(input => input.closest('label')));
+        form.prepend(listenerFields);
         const update = () => {
             Forwarder.disabled = Mode.value !== 'Forward';
             Forwarder.closest('label').hidden = Forwarder.disabled;
@@ -394,11 +396,18 @@ function buildForm(t,slot) {
                 Recursive:'Queries without a local answer are resolved from the public roots.',
                 Authoritative:'Only local records are served.'}[Mode.value]);
         };
-        const zone = ZoneText.closest('label');
-        zone.classList.add('zone-editor');
-        ZoneText.rows = 12;
+        const zoneField = ZoneText.closest('label');
+        const zoneEditor = el('div',undefined,'zone-editor');
+        const zoneBar = el('div',undefined,'zone-bar');
+        const zoneLabel = el('label',fieldDef(t,'ZoneText').label);
+        ZoneText.id = (slot || 'dnsserver-loading') + '-zone';
+        zoneLabel.htmlFor = ZoneText.id;
+        ZoneText.rows = 15;
+        ZoneText.wrap = 'off';
         ZoneText.spellcheck = false;
-        zone.append(el('small','Use $ORIGIN for relative names. An SOA marks an authoritative zone.'));
+        const zoneHint = el('p','Use $ORIGIN for relative names. An SOA marks an authoritative zone.','field-note');
+        zoneHint.id = ZoneText.id + '-hint';
+        ZoneText.setAttribute('aria-describedby',zoneHint.id);
         const zoneActions = el('div',undefined,'zone-actions');
         const file = el('input');
         file.type = 'file';
@@ -427,7 +436,9 @@ function buildForm(t,slot) {
             setTimeout(() => URL.revokeObjectURL(url),1000);
         };
         zoneActions.append(open,save,file);
-        zone.after(zoneActions);
+        zoneBar.append(zoneLabel,zoneActions);
+        zoneEditor.append(zoneBar,ZoneText,zoneHint);
+        zoneField.replaceWith(zoneEditor);
         form.addEventListener('input',() => {
             form.dataset.edits = Number(form.dataset.edits || 0) + 1;
             form.dataset.dirty = 'true';
@@ -465,7 +476,7 @@ function buildForm(t,slot) {
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
-            if (input.disabled || input.closest('label').hidden) continue;
+            if (input.disabled || input.closest('label')?.hidden) continue;
             if (type === 'switch') { if (input.checked) args[key] = true; }
             else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
             else if (type === 'textarea') args[key] = input.value;
@@ -645,12 +656,17 @@ async function elevateDhcp() {
 }
 function openTool() {
     tool = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
+    const resultCard = byId('results').closest('.output');
+    const dnsServer = tool.id === 'dnsserver';
+    resultCard.hidden = dnsServer;
+    resultCard.parentElement.classList.toggle('dns-server-workspace',dnsServer);
+    (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({dns:'Resolver replies',dnsserver:'Listener',dhcp:'DHCP packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -1293,6 +1309,13 @@ function render() {
         return;
     }
     monitorView = null;
+    if (tool.id === 'dnsserver') {
+        const draft = forms.get(activeSlot())?.dataset;
+        if (running(run) && draft?.dirty === 'true' && draft.revision && draft.revision !== dnsServerRevision(run)) {
+            byId('problem').textContent = 'The active configuration changed. Download your draft and reload the page before applying it.';
+        }
+        return;
+    }
     byId('updated').textContent = '';
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
@@ -1312,16 +1335,8 @@ function render() {
         box.replaceChildren(el('div',message,'empty'));
         return;
     }
-    if (tool.id === 'dnsserver' && running(run)) {
-        const draft = forms.get(activeSlot())?.dataset;
-        if (draft?.dirty === 'true' && draft.revision && draft.revision !== dnsServerRevision(run)) {
-            byId('problem').textContent = 'The active configuration changed. Download your draft and reload the page before applying it.';
-        }
-    }
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
-    } else if (tool.id === 'dnsserver' && running(run)) {
-        nodes.push(tiles([['Listen address',run.endpoint],['Transport','UDP and TCP'],['Resolution mode',run.settings.Mode]]));
     } else if (tool.id === 'dhcp' && run?.rows?.length) {
         byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
         nodes.push(dhcpReadings(run,box));
