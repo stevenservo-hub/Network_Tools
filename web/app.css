@@ -75,6 +75,7 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 
 .field-note{font-size:12px;line-height:1.5;color:var(--sub)}.filterbar{gap:18px;font-size:13px}.filterbar label{display:flex;align-items:center;gap:6px}.filterbar select{width:auto;padding:4px 8px;font-size:13px}.filterbar input{margin:0}
 .field[hidden]{display:none}.check.unavailable{color:var(--sub)}
+.zone-editor,.zone-actions{grid-column:1/-1}.zone-editor textarea{width:100%;min-height:10rem;resize:vertical;font:13px/1.5 var(--mono);color:var(--ink);background:#111820;border:1px solid #475565;border-radius:4px;padding:8px 10px}.zone-actions{display:flex;flex-wrap:wrap;gap:8px}
 .field-hint{margin-inline-start:21px;color:#ffd392}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
