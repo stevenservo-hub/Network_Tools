@@ -22241,7 +22241,8 @@ function Start-NetworkToolsWebUI {
     Opens the Network Tools web UI on the IPv4 loopback interface.
     .DESCRIPTION
     Each tool runs independently as the current user. The browser receives results, status changes,
-    and recording updates while the command is running. Press Ctrl+C to stop the server and its tools.
+    and recording updates while the command is running. Press Ctrl+C, or select Shut down in the web UI, to stop
+    the server and its tools.
     .PARAMETER Port
     Use this exact TCP port. By default, the web UI tries port 8080 and looks for another if it is busy.
     .PARAMETER OutputPath
@@ -22361,7 +22362,8 @@ function Start-NetworkToolsWebUI {
             catch { Write-Warning "Open $browserUrl in a browser." }
         }
         $pending = $listener.GetContextAsync()
-        while ($listener.IsListening) {
+        $shutdownRequested = $false
+        while ($listener.IsListening -and !$shutdownRequested) {
             if ($elevation -and $elevation.Process.HasExited) {
                 try {
                     switch ($elevation.Process.ExitCode) {
@@ -22736,6 +22738,13 @@ function Start-NetworkToolsWebUI {
                     $version++
                     $response.StatusCode = 202
                     $isStream = $streamUpload
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/shutdown') {
+                    if ($request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    $response.StatusCode = 202
+                    $shutdownRequested = $true
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/dhcp/elevate') {
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
                         $response.StatusCode = 403
@@ -23024,6 +23033,7 @@ function Start-NetworkToolsWebUI {
                 if (!$isStream) { try { $response.Close() } catch {} }
             }
         }
+        if ($shutdownRequested) { Write-Host 'Network Tools was shut down from the web UI.' }
     } finally {
         if ($listener) { $listener.Close() }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
