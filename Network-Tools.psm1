@@ -432,31 +432,540 @@ function Convert-FromCidr {
     }
 }
 
-function Invoke-NetworkScanProbe {
+function ConvertTo-NetworkScanIPv4Number {
+    param ([System.Net.IPAddress]$Address)
+
+    if ($Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        throw "Network scan supports IPv4 targets and subnet masks. '$Address' is an IPv6 address."
+    }
+
+    $bytes = $Address.GetAddressBytes()
+    if ([BitConverter]::IsLittleEndian) {
+        [Array]::Reverse($bytes)
+    }
+    [BitConverter]::ToUInt32($bytes, 0)
+}
+
+function Get-NetworkScanHostRange {
     param (
-        [System.Collections.Generic.IEnumerable[string]]$Addresses,
-        [int]$TimeoutMs,
-        [int]$ThrottleLimit
+        [uint32]$Address,
+        [uint32]$Mask,
+        [switch]$IncludeEndpoints
     )
 
-    $Addresses |
-        ForEach-Object -Parallel {
-            $ping = [System.Net.NetworkInformation.Ping]::new()
-            try {
-                $reply = $ping.Send($_, $using:TimeoutMs)
-                if ($reply.Status -eq 'Success') {
-                    [PSCustomObject]@{
-                        IPAddress = $_
-                        LatencyMs = $reply.RoundtripTime
+    $network = [long]($Address -band $Mask)
+    $broadcast = $network -bor (-bnot $Mask)
+    if ($IncludeEndpoints) {
+        [pscustomobject]@{ First = $network; Last = $broadcast }
+    }
+    elseif ($broadcast -gt ($network + 1)) {
+        [pscustomobject]@{ First = $network + 1; Last = $broadcast - 1 }
+    }
+}
+
+function Get-NetworkScanInterface {
+    [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+}
+
+function Get-NetworkScanAttachedRange {
+    param ([hashtable]$Limits)
+    $limited = $false
+    $attached = @(
+        foreach ($adapter in Get-NetworkScanInterface) {
+            if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+            $broadcastLink = $adapter.NetworkInterfaceType -in @(
+                'Ethernet', 'Ethernet3Megabit', 'FastEthernetT', 'FastEthernetFx', 'GigabitEthernet', 'Wireless80211'
+            )
+            foreach ($unicast in $adapter.GetIPProperties().UnicastAddresses) {
+                $address = $unicast.Address
+                $prefix = $unicast.PrefixLength
+                if ($address.AddressFamily -ne 'InterNetwork' -or $prefix -lt 1 -or $prefix -gt 32 -or ($prefix -eq 32 -and $broadcastLink) -or
+                    [System.Net.IPAddress]::IsLoopback($address)) { continue }
+
+                $number = ConvertTo-NetworkScanIPv4Number $address
+                if ($number -lt 0x01000000 -or $number -ge 0xE0000000L) { continue }
+                $mask = [uint32]((0xFFFFFFFFL -shl (32 - $prefix)) -band 0xFFFFFFFFL)
+                $range = Get-NetworkScanHostRange -Address $number -Mask $mask -IncludeEndpoints:(!$broadcastLink -or $prefix -eq 31)
+                if ($prefix -lt 22) {
+                    $limited = $true
+                    $window = Get-NetworkScanHostRange -Address $number -Mask 0xFFFFFC00L -IncludeEndpoints
+                    $range.First = [Math]::Max($range.First, $window.First)
+                    $range.Last = [Math]::Min($range.Last, $window.Last)
+                }
+                $range
+            }
+        }
+    )
+    $remaining = 4096L
+    $last = -1L
+    $combinedLimited = $false
+    foreach ($range in ($attached | Sort-Object First)) {
+        $first = [Math]::Max([long]$range.First, $last + 1)
+        if ($first -gt $range.Last) { continue }
+
+        $count = [Math]::Min($remaining, $range.Last - $first + 1)
+        if (!$count) {
+            $combinedLimited = $true
+            break
+        }
+
+        $last = $first + $count - 1
+        [pscustomobject]@{ First = $first; Last = $last }
+        $remaining -= $count
+        if ($last -lt $range.Last) {
+            $combinedLimited = $true
+            break
+        }
+    }
+
+    if ($null -ne $Limits) {
+        $Limits.PrefixCapped = $limited
+        $Limits.TotalCapped = $combinedLimited
+        return
+    }
+    $warnings = @(
+        if ($limited) { 'Automatic scan limited larger attached IPv4 subnets to /22.' }
+        if ($combinedLimited) { 'Automatic scan limited the combined target list to 4,096 unique IPv4 addresses.' }
+    )
+    if ($warnings.Count) { Write-Warning (($warnings -join ' ') + ' Enter an explicit target to scan a larger subnet.') }
+}
+
+function Get-NetworkScanAddressBatch {
+    param ([object[]]$Ranges, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
+
+    # Feed several waves to the rolling probe pool while bounding the retry list.
+    $batchSize = 10240
+    $batch = [System.Collections.Generic.List[string]]::new($batchSize)
+    foreach ($range in $Ranges) {
+        for ($i = [long]$range.First; $i -le $range.Last; $i++) {
+            if ($StopToken.IsCancellationRequested) { return }
+            $bytes = [BitConverter]::GetBytes([uint32]$i)
+            if ([BitConverter]::IsLittleEndian) {
+                [Array]::Reverse($bytes)
+            }
+            $batch.Add([System.Net.IPAddress]::new($bytes).IPAddressToString)
+            if ($batch.Count -eq $batchSize) {
+                ,$batch.ToArray()
+                $batch.Clear()
+            }
+        }
+    }
+    if ($batch.Count) { ,$batch.ToArray() }
+}
+
+
+function Stop-NetworkScanWorker {
+    param ([hashtable]$Worker)
+
+    $process = $Worker.Process
+    if (!$process) { return }
+    try {
+        if (!$process.HasExited) { $process.StandardInput.Close() }
+        if (!$process.WaitForExit(500)) {
+            $process.Kill($true)
+            if (!$process.WaitForExit(3000)) { throw 'The IPv4 probe worker did not exit after termination.' }
+        }
+    }
+    finally {
+        $process.Dispose()
+        $Worker.Process = $null
+    }
+}
+
+$script:NetworkScanWorkerCode = @'
+using System;
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace NetworkTools
+{
+    public sealed class IPv4ProbeWorker : IDisposable
+    {
+        private readonly Ping[] pool = new Ping[1024];
+
+        public async Task<int[]> Probe(string[] addresses, int timeoutMs, int limit)
+        {
+            int slots = Math.Min(addresses.Length, limit);
+            var requests = new Task[slots];
+            var stalled = new ConcurrentQueue<int>();
+            int cursor = slots - 1;
+            int deadlineMs = timeoutMs + 50;
+
+            async Task Work(int slot)
+            {
+                await Task.Yield();
+                Ping ping = pool[slot] ??= new Ping();
+                for (int i = slot; i < addresses.Length; i = Interlocked.Increment(ref cursor))
+                {
+                    try
+                    {
+                        Task<PingReply> reply = ping.SendPingAsync(IPAddress.Parse(addresses[i]), timeoutMs);
+                        if (!reply.IsCompleted)
+                        {
+                            using var cancelDelay = new CancellationTokenSource();
+                            Task delay = Task.Delay(deadlineMs, cancelDelay.Token);
+                            if (await Task.WhenAny(reply, delay).ConfigureAwait(false) != reply && !reply.IsCompleted)
+                            {
+                                stalled.Enqueue(i);
+                                return;
+                            }
+                            cancelDelay.Cancel();
+                        }
+
+                        PingReply result = await reply.ConfigureAwait(false);
+                        if (result.Status == IPStatus.Success)
+                        {
+                            Console.WriteLine(i.ToString(CultureInfo.InvariantCulture) + " " +
+                                result.RoundtripTime.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
+                    catch (PingException)
+                    {
+                        // As with an ICMP timeout, this address contributes no result.
                     }
                 }
             }
-            catch {
+
+            for (int i = 0; i < slots; i++) requests[i] = Work(i);
+            await Task.WhenAll(requests).ConfigureAwait(false);
+            int firstUnsubmitted = Math.Min(cursor + 1, addresses.Length);
+            return stalled.Concat(Enumerable.Range(firstUnsubmitted, addresses.Length - firstUnsubmitted)).ToArray();
+        }
+
+        public void Dispose()
+        {
+            foreach (Ping ping in pool) ping?.Dispose();
+        }
+    }
+}
+'@
+
+function Start-NetworkScanWorker {
+    param ([hashtable]$Worker, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
+
+    if (!$Worker.Assembly) {
+        $Worker.Directory = Join-Path ([IO.Path]::GetTempPath()) ('network-tools-scan-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($Worker.Directory)
+        $Worker.Assembly = Join-Path $Worker.Directory 'IPv4ProbeWorker.dll'
+        Add-Type -TypeDefinition $script:NetworkScanWorkerCode -OutputAssembly $Worker.Assembly -ErrorAction Stop
+    }
+    if ($StopToken.IsCancellationRequested) { return }
+
+    $workerScript = {
+        $ErrorActionPreference = 'Stop'
+        $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($env:NETWORK_TOOLS_PROBE_ASSEMBLY))
+        $probe = [NetworkTools.IPv4ProbeWorker]::new()
+        $stalled = @()
+        try {
+            [Console]::WriteLine('ready')
+            while ($null -ne ($line = [Console]::ReadLine())) {
+                $request = ConvertFrom-Json -InputObject $line
+                $stalled = $probe.Probe([string[]]$request.addresses, $request.timeout, $request.limit).GetAwaiter().GetResult()
+                $indices = ConvertTo-Json -InputObject @($stalled) -Compress
+                [Console]::WriteLine("done $indices")
+                if ($stalled.Count) { break }
             }
-            finally {
-                $ping.Dispose()
+        } finally {
+            # Pending pings can still own native buffers until process exit.
+            if (!$stalled.Count) { $probe.Dispose() }
+        }
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($workerScript.ToString()))
+    $name = if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
+    $start = [Diagnostics.ProcessStartInfo]@{
+        FileName = Join-Path $PSHOME $name
+        UseShellExecute = $false
+        CreateNoWindow = $true
+        RedirectStandardInput = $true
+        RedirectStandardOutput = $true
+        RedirectStandardError = $true
+    }
+    foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)) {
+        $start.ArgumentList.Add($argument)
+    }
+    $start.Environment['NETWORK_TOOLS_PROBE_ASSEMBLY'] = $Worker.Assembly
+    $Worker.Process = [Diagnostics.Process]::Start($start)
+    $Worker.ErrorOutput = $Worker.Process.StandardError.ReadToEndAsync()
+    $ready = $Worker.Process.StandardOutput.ReadLineAsync()
+    if (!$ready.Wait(10000) -or $ready.GetAwaiter().GetResult() -cne 'ready') {
+        throw 'The IPv4 probe worker failed to start.'
+    }
+}
+
+function Invoke-NetworkScanProbe {
+    [CmdletBinding()]
+    param (
+        [string[]]$Addresses,
+        [int]$TimeoutMs,
+        [int]$ThrottleLimit,
+        [hashtable]$Worker,
+        [scriptblock]$OnIdle,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    for ($attempt = 0; $attempt -lt 2 -and $Addresses.Count -and !$StopToken.IsCancellationRequested; $attempt++) {
+        if (!$Worker.Process) { Start-NetworkScanWorker $Worker $StopToken }
+        if ($StopToken.IsCancellationRequested) { return }
+        $inputLine = ConvertTo-Json -InputObject @{ addresses = $Addresses; timeout = $TimeoutMs; limit = $ThrottleLimit } -Compress
+        $Worker.Process.StandardInput.WriteLine($inputLine)
+        $Worker.Process.StandardInput.Flush()
+
+        $maxWaitMs = 5000 + $Addresses.Count * ([long]$TimeoutMs + 50)
+        $clock = [Diagnostics.Stopwatch]::new()
+        $pollMs = if ($OnIdle) { 25 } else { 100 }
+        while (!$StopToken.IsCancellationRequested) {
+            $clock.Restart()
+            $read = $Worker.Process.StandardOutput.ReadLineAsync()
+            while (!$read.Wait($pollMs)) {
+                if ($StopToken.IsCancellationRequested -or $PSCmdlet.Stopping) { return }
+                if ($clock.ElapsedMilliseconds -gt $maxWaitMs) { throw 'The IPv4 probe worker stopped responding.' }
+                if ($OnIdle) { & $OnIdle }
             }
-        } -ThrottleLimit $ThrottleLimit
+            $line = $read.GetAwaiter().GetResult()
+            if ($null -eq $line) {
+                $reason = if ($Worker.ErrorOutput.IsCompletedSuccessfully) { $Worker.ErrorOutput.Result.Trim() }
+                throw "The IPv4 probe worker exited before finishing. $reason"
+            }
+            if ($line.StartsWith('done ', [StringComparison]::Ordinal)) {
+                $indices = @(ConvertFrom-Json -InputObject $line.Substring(5))
+                $Addresses = @($indices | ForEach-Object { $Addresses[[int]$_] })
+                if ($Addresses.Count) { Stop-NetworkScanWorker $Worker }
+                break
+            }
+
+            $index, $latency = $line.Split(' ', 2)
+            [PSCustomObject]@{ IPAddress = $Addresses[[int]$index]; LatencyMs = [long]$latency }
+        }
+    }
+    if ($Addresses.Count -and !$StopToken.IsCancellationRequested) { Write-Verbose "$($Addresses.Count) IPv4 probes did not complete after retry." }
+}
+
+
+function Start-NetworkScanDnsLookup {
+    param ([string]$IPAddress)
+
+    [Net.Dns]::GetHostEntryAsync([ipaddress]$IPAddress)
+}
+
+function New-NetworkScanResult {
+    param ($Entry, [switch]$Update)
+
+    [pscustomobject]@{
+        PSTypeName = if ($Update) { 'NetworkTools.ScanUpdate' } else { 'NetworkTools.ScanResult' }
+        Hostname   = $Entry.Hostname
+        IPAddress  = $Entry.IPAddress
+        MACAddress = $Entry.MACAddress
+        MACVendor  = $Entry.MACVendor
+        LatencyMs  = $Entry.LatencyMs
+    }
+}
+
+function Get-NetworkScanLocalMacTable {
+    param ([object[]]$Adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+
+    $table = @{}
+    foreach ($adapter in $Adapters) {
+        if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+        try {
+            $mac = $adapter.GetPhysicalAddress().ToString()
+            if ($mac -notmatch '^[0-9A-F]{12}$' -or $mac -eq '000000000000') { continue }
+            $addresses = $adapter.GetIPProperties().UnicastAddresses
+        } catch {
+            continue
+        }
+        $formatted = $mac -replace '(..)(?=.)', '$1:'
+        foreach ($entry in $addresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetwork') {
+                $table[$entry.Address.IPAddressToString] = $formatted
+            }
+        }
+    }
+    $table
+}
+
+function New-NetworkScanLookupReader {
+    param ([ValidateSet('Arp','Oui')][string]$Kind, [string]$OuiPath)
+
+    $shell = [PowerShell]::Create()
+    try {
+        if ($Kind -eq 'Arp') {
+            [void]$shell.AddScript({
+                param ([string]$LocalSource, [string]$NeighborSource)
+                if ($null -eq $script:LocalMacs) {
+                    $script:LocalMacs = & ([scriptblock]::Create($LocalSource))
+                }
+                $table = & ([scriptblock]::Create($NeighborSource))
+                foreach ($entry in $script:LocalMacs.GetEnumerator()) {
+                    $table[$entry.Key] = $entry.Value
+                }
+                $table
+            }.ToString()).AddParameter('LocalSource', (Get-Item Function:Get-NetworkScanLocalMacTable).Definition).
+                AddParameter('NeighborSource', (Get-Item Function:Get-ArpTable).Definition)
+        } else {
+            [void]$shell.AddScript('$script:OuiLookupCache = @{}').AddStatement()
+            [void]$shell.AddScript((Get-Item Function:Get-OuiLookupData).Definition).
+                AddParameter('MapPath', $OuiPath)
+        }
+        $shell
+    } catch {
+        $shell.Dispose()
+        throw
+    }
+}
+
+function Receive-NetworkScanLookup {
+    param ($Reader, $Read)
+
+    $output = $Reader.EndInvoke($Read)
+    if ($output.Count) { $output[0] }
+}
+
+function Get-NetworkScanVendor {
+    param ([string]$Mac, [hashtable]$State)
+
+    if ($State.Vendors.ContainsKey($Mac)) { return $State.Vendors[$Mac] }
+    $vendor = 'Unknown'
+    $hex = ($Mac -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    foreach ($length in $State.Oui.OrderedPrefixLengths) {
+        if ($length -le $hex.Length) {
+            $prefix = $hex.Substring(0, $length)
+            if ($State.Oui.Map.ContainsKey($prefix)) {
+                $vendor = $State.Oui.Map[$prefix]
+                break
+            }
+        }
+    }
+    $State.Vendors[$Mac] = $vendor
+    $vendor
+}
+
+function Update-NetworkScanLookups {
+    param ([hashtable]$State)
+
+    $now = $State.Clock.ElapsedMilliseconds
+    $pending = @($State.Pending.Values)
+    foreach ($task in $State.ExpiredDns.ToArray()) {
+        if ($task.IsCompleted) {
+            if ($task.IsFaulted) { $null = $task.Exception }
+            [void]$State.ExpiredDns.Remove($task)
+        }
+    }
+    $active = $State.ExpiredDns.Count
+    foreach ($entry in $pending) {
+        $task = $entry.DnsTask
+        if (!$task) { continue }
+        if (!$task.IsCompleted) {
+            $active++
+            if ($now -lt $entry.DnsDeadline) { continue }
+            [void]$State.ExpiredDns.Add($task)
+        } elseif ($task.IsCompletedSuccessfully) {
+            if (![string]::IsNullOrWhiteSpace($task.Result.HostName)) {
+                $entry.Hostname = $task.Result.HostName
+                $entry.Changed = $true
+            }
+        } elseif ($task.IsFaulted) {
+            $null = $task.Exception
+        }
+        $entry.DnsTask = $null
+        $entry.DnsDone = $true
+    }
+
+    foreach ($entry in $pending) {
+        if ($entry.DnsDone -or $entry.DnsTask) { continue }
+        if ($State.ExpiredDns.Count -ge $State.DnsLimit) {
+            # The resolver still owns every slot. Finish these names as unknown.
+            $entry.DnsDone = $true
+        } elseif ($active -lt $State.DnsLimit) {
+            try {
+                $entry.DnsTask = Start-NetworkScanDnsLookup $entry.IPAddress
+                $entry.DnsDeadline = $State.Clock.ElapsedMilliseconds + $State.DnsTimeoutMs
+                $active++
+            } catch {
+                $entry.DnsDone = $true
+            }
+        }
+    }
+
+    if ($State.ArpRead -and $State.ArpRead.IsCompleted) {
+        try {
+            $State.Arp = (Receive-NetworkScanLookup -Reader $State.ArpReader -Read $State.ArpRead) ?? @{}
+        } catch {
+            Write-Verbose "Could not read the neighbor cache: $($_.Exception.Message)"
+        }
+        $State.ArpRead = $null
+        $State.ArpGeneration++
+        $State.NextArpRead = $State.Clock.ElapsedMilliseconds + 100
+    }
+    if ($State.OuiRead -and $State.OuiRead.IsCompleted) {
+        try {
+            $State.Oui = Receive-NetworkScanLookup -Reader $State.OuiReader -Read $State.OuiRead
+            if ($State.Oui.LastWriteTicks) { $script:OuiLookupCache[$State.OuiPath] = $State.Oui }
+        }
+        catch { Write-Verbose 'OUI map load failed. MAC vendor lookup will fall back to Unknown.' }
+        $State.OuiRead = $null
+        $State.OuiReady = $true
+    }
+
+    $needArp = $false
+    foreach ($entry in $pending) {
+        if (!$entry.MacDone) {
+            $mac = $State.Arp[$entry.IPAddress]
+            if ($mac -or $State.ArpGeneration -ge ($entry.MacSnapshot + 3)) {
+                $entry.MACAddress = if ($mac) { $mac } else { 'Unknown' }
+                $entry.MacDone = $true
+                $entry.Changed = $true
+            } else {
+                $needArp = $true
+            }
+        }
+        if ($entry.MacDone -and !$entry.VendorDone) {
+            if ($entry.MACAddress -eq 'Unknown') {
+                $entry.VendorDone = $true
+            } elseif ($State.OuiReady) {
+                $entry.MACVendor = Get-NetworkScanVendor -Mac $entry.MACAddress -State $State
+                $entry.VendorDone = $true
+                $entry.Changed = $true
+            }
+        }
+        if ($State.StreamLookups -and $entry.Changed) {
+            New-NetworkScanResult -Entry $entry -Update
+            $entry.Changed = $false
+        }
+        if ($entry.DnsDone -and $entry.MacDone -and $entry.VendorDone) {
+            if (!$State.StreamLookups) { New-NetworkScanResult -Entry $entry }
+            [void]$State.Pending.Remove($entry.IPAddress)
+        }
+    }
+    if ($needArp -and !$State.ArpRead -and $State.Clock.ElapsedMilliseconds -ge $State.NextArpRead) {
+        try {
+            if (!$State.ArpReader) { $State.ArpReader = New-NetworkScanLookupReader -Kind Arp }
+            $State.ArpRead = $State.ArpReader.BeginInvoke()
+        } catch {
+            Write-Verbose "Could not read the neighbor cache: $($_.Exception.Message)"
+            $State.ArpGeneration++
+            $State.NextArpRead = $State.Clock.ElapsedMilliseconds + 100
+        }
+    }
+    $State.NextPoll = $State.Clock.ElapsedMilliseconds + 20
+}
+
+function Get-NetworkScanDefaultThrottleLimit {
+    if ($IsWindows) { return 1024 }
+    if ($IsLinux) {
+        try {
+            [Net.Sockets.Socket]::new('InterNetwork','Raw','Icmp').Dispose()
+            return 1024
+        } catch [Net.Sockets.SocketException] {
+            # .NET uses a ping subprocess for each probe when raw sockets are unavailable.
+            return 256
+        }
+    }
+    return 50
 }
 
 function Invoke-NetworkScan {
@@ -465,18 +974,24 @@ function Invoke-NetworkScan {
     Performs a parallel ping sweep and attempts to retrieve MAC addresses from the local ARP cache.
 
     .DESCRIPTION
-    Accepts CIDR (e.g., 192.168.1.0/24) or standard mask (e.g., 192.168.1.0 255.255.255.0).
-    Requires PowerShell 7+ for the ForEach-Object -Parallel switch.
+    Scans attached IPv4 subnets when Target is omitted or blank. For larger subnets,
+    warns and scans the /22 containing each local interface address. The combined
+    automatic scan is capped at 4,096 unique IPv4 addresses. If no eligible subnet
+    is found, writes a warning and returns no results.
+    Requires PowerShell 7+.
     Emits result objects as hosts are discovered instead of waiting for full scan completion.
 
     .PARAMETER Target
-    Target network expressed as CIDR (192.168.1.0/24) or address plus subnet mask.
+    Target IPv4 network expressed as CIDR (192.168.1.0/24) or address plus subnet mask.
+    Omit this parameter or leave it blank to scan subnets on active local IPv4 interfaces.
 
     .PARAMETER TimeoutMs
-    ICMP timeout in milliseconds for each host probe.
+    Native ICMP timeout in milliseconds. A probe that does not complete within an additional 50 ms is retried once.
 
     .PARAMETER ThrottleLimit
-    Maximum number of concurrent ping operations.
+    Maximum concurrent IPv4 pings, up to 1,024. Defaults to 1,024 on Windows and on Linux
+    when raw ICMP sockets are available. Linux defaults to 256 when .NET uses the ping
+    subprocess fallback. Other platforms default to 50.
 
     .PARAMETER ResolveMacVendor
     When set, resolves discovered MAC addresses to likely vendors using Resolve-MacVendor.
@@ -497,145 +1012,154 @@ function Invoke-NetworkScan {
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory = $true, Position = 0)]
-        [ValidateNotNullOrEmpty()]
+        [Parameter(Position = 0)]
         [string]$Target,
 
+        [ValidateRange(0, 2147483597)]
         [int]$TimeoutMs = 300,
-        [int]$ThrottleLimit = 50,
+        [ValidateRange(1, 2147483647)]
+        [int]$ThrottleLimit = (Get-NetworkScanDefaultThrottleLimit),
         [int]$DnsTimeout = 5,
         [switch]$ResolveMacVendor,
-        [switch]$ResolveDns
+        [switch]$ResolveDns,
+        [Parameter(DontShow)][switch]$StreamLookups,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
-    $ipStr = ""
-    $maskBits = 0
-    $maskInt = 0
-
-    if ($Target -match '/') {
-        $ipStr, $maskStr = $Target.Split('/')
-        $maskBits = [int]$maskStr
-        # Shift, mask the upper 32 bits to prevent overflow, then cast.
-        $maskInt = [uint32]((0xFFFFFFFFL -shl (32 - $maskBits)) -band 0xFFFFFFFFL)
-    } else {
-        $ipStr, $maskStr = $Target -split '\s+|,', 2
-        $maskBytes = [System.Net.IPAddress]::Parse($maskStr).GetAddressBytes()
-        if ([BitConverter]::IsLittleEndian) {
-            [Array]::Reverse($maskBytes)
-        }
-
-        $maskInt = [BitConverter]::ToUInt32($maskBytes, 0)
-
-        # Calculate CIDR bits by counting 1 bits in the mask.
-        $maskBits = [Convert]::ToString($maskInt, 2).Replace("0", "").Length
-    }
-
-    $ipBytes = [System.Net.IPAddress]::Parse($ipStr).GetAddressBytes()
-    if ([BitConverter]::IsLittleEndian) {
-        [Array]::Reverse($ipBytes)
-    }
-    $ipInt = [BitConverter]::ToUInt32($ipBytes, 0)
-
-    # Base network and broadcast addresses as 32-bit integers.
-    $networkInt = $ipInt -band $maskInt
-    $broadcastInt = $networkInt -bor (-bnot $maskInt)
-
-    $ipList = [System.Collections.Generic.List[string]]::new()
-    for ($i = $networkInt + 1; $i -lt $broadcastInt; $i++) {
-        $bytes = [BitConverter]::GetBytes([uint32]$i)
-        if ([BitConverter]::IsLittleEndian) {
-            [Array]::Reverse($bytes)
-        }
-        $ipList.Add([System.Net.IPAddress]::new($bytes).IPAddressToString)
-    }
-
-    Write-Verbose "Pinging $($ipList.Count) IPs..."
-
-    $arpTable = Get-ArpTable
-    $vendorCache = @{}
-    $ouiMap = $null
-    $orderedPrefixLengths = @()
-
-    if ($ResolveMacVendor) {
-        try {
-            $lookupData = Get-OuiLookupData -MapPath (Join-Path -Path $PSScriptRoot -ChildPath 'data\\oui-map.csv')
-            $ouiMap = $lookupData.Map
-            $orderedPrefixLengths = $lookupData.OrderedPrefixLengths
-        }
-        catch {
-            Write-Verbose "OUI map load failed. MAC vendor lookup will fall back to Unknown."
-        }
-    }
-
-    Invoke-NetworkScanProbe -Addresses $ipList -TimeoutMs $TimeoutMs -ThrottleLimit $ThrottleLimit |
-        ForEach-Object {
-            $mac = if ($arpTable.ContainsKey($_.IPAddress)) {
-                $arpTable[$_.IPAddress]
-            } else {
-                'Unknown'
+    if ($StopToken.IsCancellationRequested) { return }
+    if ([string]::IsNullOrWhiteSpace($Target)) {
+        $limits = if ($StreamLookups) { @{} }
+        $ranges = @(Get-NetworkScanAttachedRange -Limits $limits)
+        if ($limits.PrefixCapped -or $limits.TotalCapped) {
+            [pscustomobject]@{
+                PSTypeName = 'NetworkTools.ScanLimits'
+                PrefixCapped = $limits.PrefixCapped
+                TotalCapped = $limits.TotalCapped
             }
+        }
+        if (!$ranges.Count) {
+            Write-Warning 'No eligible attached IPv4 subnet was found. Specify -Target to scan a network.'
+            return
+        }
+    }
+    else {
+        $isCidr = $Target.Contains('/')
+        $ipStr, $suffix = if ($isCidr) {
+            $Target -split '/', 2
+        }
+        else {
+            $Target -split '\s+|,', 2
+        }
+        $ipInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($ipStr))
+        if ($isCidr) {
+            $prefix = 0
+            if (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
+                throw "Invalid IPv4 prefix length in '$Target'. Use a value from 0 to 32."
+            }
+            $mask = [uint32]((0xFFFFFFFFL -shl (32 - $prefix)) -band 0xFFFFFFFFL)
+        }
+        else {
+            $mask = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($suffix))
+        }
+        $ranges = @(Get-NetworkScanHostRange -Address $ipInt -Mask $mask)
+    }
+    if (!$ranges.Count) { return }
 
-            if ($mac -eq 'Unknown') {
-                foreach ($retry in 1..3) {
-                    Start-Sleep -Milliseconds 100
-                    $freshArp = Get-ArpTable
-                    if ($freshArp.ContainsKey($_.IPAddress)) {
-                        $mac = $freshArp[$_.IPAddress]
-                        break
+
+    $worker = @{}
+    $probeLimit = [Math]::Min(1024, $ThrottleLimit)
+    $dnsLimit = if ($PSBoundParameters.ContainsKey('ThrottleLimit')) { $ThrottleLimit } else { 50 }
+    $state = @{
+        Clock = [Diagnostics.Stopwatch]::StartNew()
+        Pending = [Collections.Generic.Dictionary[string,object]]::new()
+        ExpiredDns = [Collections.Generic.List[object]]::new()
+        NextPoll = 0L
+        NextArpRead = 0L
+        Arp = @{}
+        ArpReader = $null
+        ArpRead = $null
+        ArpGeneration = 0
+        DnsLimit = $dnsLimit
+        DnsTimeoutMs = [Math]::Max(0L, [long]$DnsTimeout * 1000)
+        StreamLookups = [bool]$StreamLookups
+        Vendors = @{}
+        OuiPath = Join-Path $PSScriptRoot 'data/oui-map.csv'
+        OuiReader = $null
+        OuiRead = $null
+        OuiReady = $false
+        Oui = $null
+    }
+    $advance = { Update-NetworkScanLookups $state }
+    try {
+        if ($ResolveMacVendor) {
+            try {
+                $cached = $script:OuiLookupCache[$state.OuiPath]
+                if ($cached -and $cached.LastWriteTicks -eq (Get-Item -LiteralPath $state.OuiPath -ErrorAction Stop).LastWriteTimeUtc.Ticks) {
+                    $state.Oui = $cached
+                    $state.OuiReady = $true
+                } else {
+                    $state.OuiReader = New-NetworkScanLookupReader -Kind Oui -OuiPath $state.OuiPath
+                    $state.OuiRead = $state.OuiReader.BeginInvoke()
+                }
+            } catch {
+                $state.OuiReady = $true
+                Write-Verbose 'OUI map load failed. MAC vendor lookup will fall back to Unknown.'
+            }
+        }
+        Get-NetworkScanAddressBatch -Ranges $ranges -StopToken $StopToken | ForEach-Object {
+            Write-Verbose "Pinging batch of $($_.Count) IPs..."
+            Invoke-NetworkScanProbe -Addresses $_ -TimeoutMs $TimeoutMs -ThrottleLimit $probeLimit -Worker $worker -OnIdle $advance -StopToken $StopToken |
+                ForEach-Object {
+                    if ($StopToken.IsCancellationRequested) { return }
+                    if ($_.PSObject.TypeNames[0] -in 'NetworkTools.ScanResult','NetworkTools.ScanUpdate') {
+                        $_
+                        return
+                    }
+                    $entry = [pscustomobject]@{
+                        IPAddress = $_.IPAddress; LatencyMs = $_.LatencyMs; Hostname = $null
+                        MACAddress = $null; MACVendor = $null; MacDone = $false
+                        MacSnapshot = [Math]::Max(1, $state.ArpGeneration)
+                        VendorDone = !$ResolveMacVendor
+                        DnsDone = !$ResolveDns; DnsTask = $null; DnsDeadline = 0L; Changed = $false
+                    }
+                    $state.Pending.Add($entry.IPAddress, $entry)
+                    if ($StreamLookups) { New-NetworkScanResult -Entry $entry }
+                    if ($state.Clock.ElapsedMilliseconds -ge $state.NextPoll) {
+                        Update-NetworkScanLookups $state
                     }
                 }
+            # Let web scans carry one batch of pending lookups into the next set of probes.
+            $pendingLimit = if ($StreamLookups) { $_.Count } else { 0 }
+            while ($state.Pending.Count -gt $pendingLimit -and !$StopToken.IsCancellationRequested) {
+                Update-NetworkScanLookups $state
+                if ($state.Pending.Count -gt $pendingLimit) { Start-Sleep -Milliseconds 20 }
             }
-
-            $vendor = $null
-            if ($ResolveMacVendor -and $mac -ne 'Unknown') {
-                if ($vendorCache.ContainsKey($mac)) {
-                    $vendor = $vendorCache[$mac]
-                }
-                else {
-                    $vendor = 'Unknown'
-                    if ($null -ne $ouiMap) {
-                        $macHex = ($mac -replace '[^0-9A-Fa-f]', '').ToUpper()
-                        foreach ($length in $orderedPrefixLengths) {
-                            if ($length -le $macHex.Length) {
-                                $candidate = $macHex.Substring(0, $length)
-                                if ($ouiMap.ContainsKey($candidate)) {
-                                    $vendor = $ouiMap[$candidate]
-                                    break
-                                }
-                            }
-                        }
-                    }
-
-                    $vendorCache[$mac] = $vendor
-                }
-            }
-
-            [PSCustomObject]@{
-                Hostname   = $null
-                IPAddress  = $_.IPAddress
-                MACAddress = $mac
-                MACVendor  = $vendor
-                LatencyMs  = $_.LatencyMs
-            }
-        } |
-        ForEach-Object -Parallel {
-            if ($using:ResolveDns) {
-                $dnsTimeout = $using:DnsTimeout * 1000
+        }
+        while ($state.Pending.Count -and !$StopToken.IsCancellationRequested) {
+            Update-NetworkScanLookups $state
+            if ($state.Pending.Count) { Start-Sleep -Milliseconds 20 }
+        }
+    } finally {
+        try { Stop-NetworkScanWorker $worker }
+        finally {
+            foreach ($kind in 'Arp','Oui') {
+                $reader = $state["${kind}Reader"]
+                if (!$reader) { continue }
                 try {
-                    $result = [System.Net.Dns]::BeginGetHostEntry($_.IPAddress, $null, $null)
-                    if ($result.AsyncWaitHandle.WaitOne($dnsTimeout)) {
-                        $entry = [System.Net.Dns]::EndGetHostEntry($result)
-                        if ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace($entry.HostName)) {
-                            $_.Hostname = $entry.HostName
-                        }
-                    }
-                }
-                catch {
+                    # Closing a runspace with queued work can tear down the host process.
+                    if ($state["${kind}Read"]) { $null = $reader.EndInvoke($state["${kind}Read"]) }
+                } catch {
+                    Write-Verbose "Could not finish the $kind lookup: $($_.Exception.Message)"
+                } finally {
+                    $reader.Dispose()
                 }
             }
-            $_.PSObject.TypeNames.Insert(0, 'NetworkTools.ScanResult')
-            $_
-        } -ThrottleLimit $ThrottleLimit
+            if ($worker.Directory) {
+                [IO.File]::Delete($worker.Assembly)
+                [IO.Directory]::Delete($worker.Directory)
+            }
+        }
+    }
 }
 #
 # A small, dependency-free SNMP manager: BER encoding, community (v1/v2c) and
@@ -23307,8 +23831,21 @@ function Start-NetworkToolsWebUI {
                             $run.Stamp++
                             $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
                         }
+                    } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.ScanLimits' -and $run.View.tool -eq 'scan') {
+                        $run.View.scanLimits = @{ prefixCapped = $record.PrefixCapped; totalCapped = $record.TotalCapped }
+                    } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.ScanUpdate' -and $run.View.tool -eq 'scan') {
+                        $row = $run.ScanRows[$record.IPAddress]
+                        if (!$row) { continue }
+                        $row.Hostname = $record.Hostname
+                        $row.MACAddress = $record.MACAddress
+                        $row.MACVendor = $record.MACVendor
                     } else {
-                        if ($run.View.rows.Count -eq $run.RowLimit) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
+                        if ($run.View.rows.Count -eq $run.RowLimit) {
+                            $removed = $run.View.rows.Dequeue()
+                            if ($run.ScanRows) { $run.ScanRows.Remove($removed.IPAddress) }
+                            $run.View.omitted++
+                        }
+                        if ($run.View.tool -eq 'scan') { $run.ScanRows[$record.IPAddress] = $record }
                         $run.View.rows.Enqueue($record)
                     }
                     $version++
@@ -23854,10 +24391,11 @@ function Start-NetworkToolsWebUI {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
-                        if ($owner) {
-                            if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
-                                throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
-                            }
+                        if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
+                        if ($owner -and !$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
+                            throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
+                        }
+                        if ($owner -or $id -eq 'scan') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -23870,6 +24408,7 @@ function Start-NetworkToolsWebUI {
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
                             Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
                             RowLimit = if ($owner) { 200 } else { 2000 }
+                            ScanRows = if ($id -eq 'scan') { @{} }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
                         }
@@ -23910,11 +24449,14 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        foreach ($r in $runs.Values) { if (($r.Owner -or $r.View.tool -eq 'tftpserver') -and $r.StopSource) { $r.StopSource.Cancel() } }
+        foreach ($r in $runs.Values) {
+            if ($r.StopSource -and ($r.Owner -or $r.View.tool -eq 'scan' -or $r.View.tool -eq 'tftpserver')) { $r.StopSource.Cancel() }
+        }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
             if ($r.Job) {
-                if ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
+                if ($r.View.tool -eq 'scan') { [void]$r.Job.Finished.WaitOne(5000) }
+                elseif ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
