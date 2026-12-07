@@ -23598,7 +23598,7 @@ function Start-NetworkToolsWebUI {
                     if ($elevation) { $response.StatusCode = 409; continue }
                     $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdhs]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdhsv]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     $action = $Matches[3]
@@ -23641,7 +23641,7 @@ function Start-NetworkToolsWebUI {
                             $response.StatusCode = 204
                             continue
                         }
-                        $prefix = if ($id -eq 'dhcpserver') { 's-' } else { 'h-' }
+                        $prefix = if ($id -eq 'dhcpserver') { 'v-' } else { 'h-' }
                         if (!$slot.StartsWith($prefix, [StringComparison]::Ordinal) -or $action -notin 'start','stop','close') {
                             $response.StatusCode = 404; continue
                         }

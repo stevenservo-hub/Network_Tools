@@ -64,7 +64,7 @@ let elevating = false;
 let dhcpSlotsAvailable;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
-const dhcpPrefixes = {dhcp:'h-',dhcpserver:'s-'};
+const dhcpPrefixes = {dhcp:'h-',dhcpserver:'v-'};
 const ownsDhcpTabs = id => Object.hasOwn(dhcpPrefixes,id);
 const newDhcpSlot = id => dhcpPrefixes[id] + randomId();
 const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:[newDhcpSlot('dhcp')], dhcpserver:[newDhcpSlot('dhcpserver')]};

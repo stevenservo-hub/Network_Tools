@@ -9436,7 +9436,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $tool.hint | Should -Match 'Allow inbound UDP 67'
         }
         $catalog.dhcpTabLimit | Should -Be 16
-        $slot = 's-' + [guid]::NewGuid().ToString('N')
+        $slot = 'v-' + [guid]::NewGuid().ToString('N')
         $headers = @{'X-Network-Tools' = '1'}
         $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $response.StatusCode | Should -Be 403
