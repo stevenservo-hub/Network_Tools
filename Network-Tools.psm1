@@ -27230,59 +27230,82 @@ function Resolve-TlsInspectorHost {
     if ([Net.IPAddress]::TryParse($Name, [ref]$address)) { return $address.ToString() }
     $ascii = [Globalization.IdnMapping]::new().GetAscii($Name.TrimEnd('.')).ToLowerInvariant()
     if ($ascii.Length -gt 253 -or $ascii -notmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$') {
-        throw 'Enter a DNS hostname or IP address. Specify the port separately.'
+        throw 'Enter a DNS hostname or IP address.'
     }
     $ascii
 }
 
-function Get-TlsInspectorOpenSsl {
-    $command = Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($command) { return $command.Source }
-    if ($IsWindows) {
-        $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        $roots = @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('ProgramFilesX86'))
-        $candidates = foreach ($root in $roots) { if ($root) { Join-Path $root 'Git/usr/bin/openssl.exe' } }
-        if ($git) { $candidates = @((Join-Path (Split-Path $git.Source) '../usr/bin/openssl.exe')) + @($candidates) }
-        foreach ($candidate in $candidates) {
-            if ([IO.File]::Exists($candidate)) { return [IO.Path]::GetFullPath($candidate) }
+function Resolve-TlsInspectorEndpoint {
+    param ([string]$Address, [int]$Port)
+
+    $Address = $Address.Trim()
+    $defaultPort = 443
+    if ($Address -match '^(?<scheme>[a-z][a-z0-9+.-]*)://(?<authority>[^/?#]+)(?:[/?#].*)?$') {
+        $ports = @{ https = 443; wss = 443; tls = 443; ssl = 443; ldaps = 636; imaps = 993
+            pop3s = 995; smtps = 465; ftps = 990; mqtts = 8883; nntps = 563 }
+        if (!$ports.ContainsKey($Matches.scheme)) { throw 'Use a direct TLS scheme such as https, ldaps, or tls. STARTTLS is unavailable.' }
+        $defaultPort = $ports[$Matches.scheme]
+        $Address = $Matches.authority
+    }
+
+    $explicitPort = $null
+    $addressIp = $null
+    if ($Address.StartsWith('[') -or ![Net.IPAddress]::TryParse($Address, [ref]$addressIp)) {
+        if ($Address -notmatch '^(?<host>\[[^\]]+\]|[^:\[\]]+)(?::(?<port>[0-9]+))?$') {
+            throw 'Enter a hostname, an IP address, or host:port. Use brackets around IPv6 with a port.'
+        }
+        $Address = $Matches.host
+        if ($Matches.port) {
+            $number = 0
+            if (![int]::TryParse($Matches.port, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
+                throw 'Enter a port from 1 to 65535.'
+            }
+            $explicitPort = $number
         }
     }
-    throw 'OpenSSL is required for local inspection. Install it on PATH or use Git for Windows with its bundled OpenSSL.'
+    if ($Port -and $explicitPort -and $Port -ne $explicitPort) { throw 'The address and -Port specify different ports.' }
+    if (!$Port) { $Port = $defaultPort }
+    @{
+        ComputerName = Resolve-TlsInspectorHost $Address
+        Port = $explicitPort ?? $Port
+    }
 }
 
-function Invoke-TlsInspectorOpenSsl {
-    param ([string]$Executable, [string[]]$Arguments, [string]$Pem, [int]$TimeoutMs, [Threading.CancellationToken]$StopToken)
-
-    $process = [Diagnostics.Process]::new()
-    $deadline = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
-    $deadline.CancelAfter($TimeoutMs)
-    try {
-        $process.StartInfo.FileName = $Executable
-        $process.StartInfo.UseShellExecute = $false
-        $process.StartInfo.CreateNoWindow = $true
-        $process.StartInfo.RedirectStandardInput = $true
-        $process.StartInfo.RedirectStandardOutput = $true
-        $process.StartInfo.RedirectStandardError = $true
-        foreach ($argument in $Arguments) { $process.StartInfo.ArgumentList.Add($argument) }
-        $StopToken.ThrowIfCancellationRequested()
-        [void]$process.Start()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        try {
-            if ($Pem) { $process.StandardInput.Write($Pem) }
-            $process.StandardInput.Close()
-            while (!$process.WaitForExit(50)) { $deadline.Token.ThrowIfCancellationRequested() }
-        } catch {
-            $StopToken.ThrowIfCancellationRequested()
-            if ($deadline.IsCancellationRequested) { throw "OpenSSL timed out after $TimeoutMs ms." }
-            throw
+function Initialize-TlsInspector {
+    if ($script:TlsInspectorNamespace) { return $script:TlsInspectorNamespace }
+    $source = @(
+        foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs') {
+            [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
         }
-        @{ ExitCode = $process.ExitCode; Output = $stdout.GetAwaiter().GetResult(); Error = $stderr.GetAwaiter().GetResult() }
-    } finally {
-        try { if ($process.Id -and !$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(1000) } } catch { }
-        $process.Dispose()
-        $deadline.Dispose()
+    )
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source -join '\0'))).Replace('-', '') }
+    finally { $hash.Dispose() }
+    $namespace = 'NetworkTools.Tls.N' + $digest.Substring(0, 16)
+    $typeName = "$namespace.Handshake"
+    if (!($typeName -as [type])) {
+        [Threading.Monitor]::Enter([string]::Intern($typeName))
+        try {
+            if (!($typeName -as [type])) {
+                $imports = @($source -split '\r?\n' | Where-Object { $_ -match '^using ' } | Sort-Object -Unique)
+                $body = @($source -split '\r?\n' | Where-Object { $_ -notmatch '^using ' })
+                $defines = @(
+                    if ($IsWindows) { '#define WINDOWS_PROBE' }
+                    if ([Environment]::Version.Major -ge 8) { '#define MODERN_CRYPTO' }
+                    if ([Environment]::Version.Major -ge 6) { '#define CHACHA20' }
+                )
+                $compiler = @{}
+                $referenceDir = Join-Path $PSHOME 'ref'
+                if ($IsWindows -and ![IO.File]::Exists((Join-Path $referenceDir 'System.Security.Cryptography.Cng.dll'))) {
+                    $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($referenceDir, '*.dll') +
+                        (Join-Path $PSHOME 'System.Security.Cryptography.Cng.dll')
+                }
+                Add-Type -TypeDefinition (($defines + $imports + $body -join [Environment]::NewLine).Replace('__NAMESPACE__', $namespace)) -ErrorAction Stop @compiler
+            }
+        } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
     }
+    $script:TlsInspectorNamespace = $namespace
+    $namespace
 }
 
 function ConvertTo-TlsInspectorText {
@@ -27291,30 +27314,53 @@ function ConvertTo-TlsInspectorText {
     $Text -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]', [string][char]0xFFFD
 }
 
+function Get-TlsInspectorValidity {
+    param ([datetime]$Now, $ValidFrom, $ValidTo, [int]$ExpiryWarningDays)
+
+    if ($ValidFrom -is [datetime]) { $ValidFrom = $ValidFrom.ToString('o') }
+    if ($ValidTo -is [datetime]) { $ValidTo = $ValidTo.ToString('o') }
+    $from = [datetimeoffset]::MinValue
+    $until = [datetimeoffset]::MinValue
+    $hasFrom = [datetimeoffset]::TryParse([string]$ValidFrom, [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$from)
+    $hasUntil = [datetimeoffset]::TryParse([string]$ValidTo, [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$until)
+    $days = if ($hasUntil) { [int][math]::Floor(($until.UtcDateTime - $Now).TotalDays) }
+    $status = if ($hasUntil -and $until.UtcDateTime -le $Now) { 'Expired' }
+        elseif ($hasFrom -and $from.UtcDateTime -gt $Now) { 'NotYetValid' }
+        elseif ($hasUntil -and $ExpiryWarningDays -gt 0 -and $days -lt $ExpiryWarningDays) { 'ExpiresSoon' }
+    @{ Status = $status; DaysUntilExpiry = $days }
+}
+
 function Get-TlsInspectorCertificate {
-    param ($Certificate, [string]$Executable, [int]$TimeoutMs, [Threading.CancellationToken]$StopToken,
+    param ($Certificate, [type]$DetailType,
         [datetime]$Now, [int]$ExpiryWarningDays, [string[]]$ChainStatus)
 
     $subject = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     $issuer = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $true)
     $from = $Certificate.NotBefore.ToUniversalTime()
     $until = $Certificate.NotAfter.ToUniversalTime()
-    $days = [math]::Floor(($until - $Now).TotalDays)
+    $validity = Get-TlsInspectorValidity $Now $from $until $ExpiryWarningDays
+    $days = $validity.DaysUntilExpiry
     $pem = "-----BEGIN CERTIFICATE-----`n$([Convert]::ToBase64String($Certificate.RawData, 'InsertLineBreaks'))`n-----END CERTIFICATE-----`n"
-    $raw = Invoke-TlsInspectorOpenSsl $Executable @('x509','-text','-noout') $pem $TimeoutMs $StopToken
-    $publicKey = [regex]::Match($raw.Output, '(?m)^\s*Public Key Algorithm: ([^\r\n]+)')
-    $keySize = [regex]::Match($raw.Output, '(?m)^\s*Public-Key: \((\d+) bit\)')
-    $key = if ($publicKey.Success) { $publicKey.Groups[1].Value } else { $Certificate.PublicKey.Oid.Value }
-    $bits = if ($keySize.Success) { [int]$keySize.Groups[1].Value }
+    $key = $Certificate.PublicKey.Oid.FriendlyName ?? $Certificate.PublicKey.Oid.Value
+    $bits = $DetailType::KeySize($Certificate)
+
     $signature = $Certificate.SignatureAlgorithm.FriendlyName ?? $Certificate.SignatureAlgorithm.Value
     $issues = @(
-        if ($until -le $Now) { @{ Severity = 'Error'; Message = 'Certificate has expired.' } }
-        elseif ($from -gt $Now) { @{ Severity = 'Error'; Message = 'Certificate is not yet valid.' } }
-        elseif ($days -lt $ExpiryWarningDays) { @{ Severity = 'Warning'; Message = "Certificate expires in $days whole days." } }
+        switch ($validity.Status) {
+            'Expired' { @{ Validity = $true; Severity = 'Error'; Message = 'Certificate has expired.' } }
+            'NotYetValid' { @{ Validity = $true; Severity = 'Error'; Message = 'Certificate is not yet valid.' } }
+            'ExpiresSoon' {
+                $remaining = if ($days -eq 0) { 'less than a day' } elseif ($days -eq 1) { '1 day' } else { "$days days" }
+                @{ Validity = $true; Severity = 'Warning'; Message = "Certificate expires in $remaining." }
+            }
+        }
         if ($signature -match 'md[245]|sha-?1(?!\d)' -or $Certificate.SignatureAlgorithm.Value -in '1.2.840.113549.1.1.4','1.2.840.113549.1.1.5','1.2.840.10045.4.1','1.2.840.10040.4.3') {
             @{ Severity = 'Warning'; Message = "Weak signature algorithm ($signature)." }
         }
-        if ($bits -and (($key -match 'rsa|dsa' -and $bits -lt 2048) -or ($key -eq 'id-ecPublicKey' -and $bits -lt 224))) {
+        if ($bits -and (($Certificate.PublicKey.Oid.Value -in '1.2.840.113549.1.1.1','1.2.840.113549.1.1.10','1.2.840.10040.4.1' -and $bits -lt 2048) -or
+            ($Certificate.PublicKey.Oid.Value -eq '1.2.840.10045.2.1' -and $bits -lt 224))) {
             @{ Severity = 'Warning'; Message = "Weak public key ($key, $bits bits)." }
         }
     )
@@ -27324,12 +27370,12 @@ function Get-TlsInspectorCertificate {
             $extensions[$extension.Oid.Value] = ConvertTo-TlsInspectorText ($extension.Format($true).Trim())
         }
     }
-    [pscustomobject]@{
+    $row = [pscustomobject]@{
         Name = ConvertTo-TlsInspectorText ($subject ?? $Certificate.Subject)
         IssuerName = ConvertTo-TlsInspectorText ($issuer ?? $Certificate.Issuer)
         Subject = ConvertTo-TlsInspectorText $Certificate.Subject
         Issuer = ConvertTo-TlsInspectorText $Certificate.Issuer
-        ValidFrom = $from; ValidTo = $until; DaysUntilExpiry = $days
+        ValidFrom = $from; ValidTo = $until; DaysUntilExpiry = $days; ValidityStatus = $validity.Status
         SerialNumber = $Certificate.SerialNumber
         Fingerprint = $Certificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
         KeyAlgorithm = $key; KeySize = $bits; SignatureAlgorithm = $signature
@@ -27337,47 +27383,143 @@ function Get-TlsInspectorCertificate {
         ExtendedKeyUsage = $extensions['2.5.29.37']; BasicConstraints = $extensions['2.5.29.19']
         AuthorityInformationAccess = $extensions['1.3.6.1.5.5.7.1.1']
         ChainStatus = @($ChainStatus | Where-Object { $_ }); Issues = $issues
-        Pem = $pem; OpenSslText = if ($raw.ExitCode -eq 0) { ConvertTo-TlsInspectorText ($raw.Output.TrimEnd()) }
+        Pem = $pem; CertificateText = ConvertTo-TlsInspectorText ($DetailType::Describe($Certificate, $bits))
         PresentedPosition = $null; PathPosition = $null; Source = ''; Role = ''
     }
+    Add-Member -InputObject $row -MemberType AliasProperty -Name OpenSslText -Value CertificateText
+    $row
+}
+
+function Get-TlsInspectorFileReport {
+    param ([byte[]]$CertificateData, [string]$FileName, [Security.SecureString]$Password,
+        [int]$ExpiryWarningDays = 30,
+        [Threading.CancellationToken]$StopToken)
+
+    $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+    $decoded = $null
+    try {
+        if (!$CertificateData.Length -or $CertificateData.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
+        $StopToken.ThrowIfCancellationRequested()
+        $encoding = ''
+        $expectedType = $null
+        if ($CertificateData[0] -ne 0x30) {
+            $source = [Text.Encoding]::UTF8.GetString($CertificateData).TrimStart([char]0xFEFF).Trim()
+            $blocks = [regex]::Matches($source, '-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----')
+            if ($blocks.Count) {
+                if ($blocks.Count -gt 64) { throw 'The inspector can read up to 64 certificates per file.' }
+                foreach ($block in $blocks) {
+                    $bytes = [Convert]::FromBase64String($block.Groups[1].Value)
+                    if ([Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($bytes) -ne 'Cert') {
+                        throw 'A PEM certificate block does not contain an X.509 certificate.'
+                    }
+                    $certificates.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes)) | Out-Null
+                }
+                $format = 'PEM'
+            } else {
+                if ($source -cmatch '^-----BEGIN (PKCS7|CMS|PKCS12|PFX)-----\s*([A-Za-z0-9+/=\s]+?)-----END \1-----$') {
+                    $expectedType = if ($Matches[1] -in 'PKCS7','CMS') { 'Pkcs7' } else { 'Pfx' }
+                    $source = $Matches[2]
+                    $encoding = 'PEM '
+                } else { $encoding = 'Base64 ' }
+                try { $decoded = [Convert]::FromBase64String($source) }
+                catch { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+            }
+        }
+        if (!$certificates.Count) {
+            $bytes = $decoded ?? $CertificateData
+            try { $contentType = [Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($bytes) }
+            catch { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+            if ($expectedType -and $contentType -ne $expectedType) { throw 'The PEM container does not match its format label.' }
+            switch ($contentType) {
+                'Cert' { $format = "${encoding}DER"; $certificates.Import($bytes) }
+                'Pkcs7' { $format = "${encoding}PKCS#7"; $certificates.Import($bytes) }
+                'Pfx' {
+                    $format = "${encoding}PKCS#12"
+                    $plainText = if ($Password) { [pscredential]::new('PKCS12', $Password).GetNetworkCredential().Password } else { '' }
+                    try {
+                        $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+                        $loader = 'System.Security.Cryptography.X509Certificates.X509CertificateLoader' -as [type]
+                        if ($loader) {
+                            $limits = [Security.Cryptography.X509Certificates.Pkcs12LoaderLimits]::new()
+                            $limits.IgnorePrivateKeys = $true
+                            $certificates = $loader::LoadPkcs12Collection($bytes, $plainText, $flags, $limits)
+                        }
+                        else { $certificates.Import($bytes, $plainText, $flags) }
+                    } catch { throw 'Could not open PKCS#12. Check the password and file format.' }
+                    finally { $plainText = $null }
+                }
+                default { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+            }
+        }
+        if (!$certificates.Count) { throw 'The file contains no certificates.' }
+        if ($certificates.Count -gt 64) { throw 'The inspector can read up to 64 certificates per file.' }
+
+        $now = [datetime]::UtcNow
+        $detailType = "$(Initialize-TlsInspector).CertificateDetail" -as [type]
+        $rows = @(foreach ($cert in $certificates) {
+            $StopToken.ThrowIfCancellationRequested()
+            $row = Get-TlsInspectorCertificate $cert $detailType $now $ExpiryWarningDays @()
+            $row.Source = 'File'
+            $row
+        })
+        [pscustomobject]@{
+            PSTypeName = 'NetworkTools.TlsCertificateReport'
+            File = [pscustomobject]@{ Name = $FileName; Format = $format; Certificates = $rows }
+        }
+    } finally {
+        foreach ($cert in $certificates) { $cert.Dispose() }
+        if ($decoded) { [Array]::Clear($decoded, 0, $decoded.Length) }
+        if ($CertificateData) { [Array]::Clear($CertificateData, 0, $CertificateData.Length) }
+    }
+}
+
+function Export-TlsInspectorCertificates {
+    param ($Certificates, [string]$Format)
+
+    if ($Format -eq 'pem') { return ,([Text.Encoding]::ASCII.GetBytes($Certificates.Pem -join '')) }
+    if ($Format -in 'der','base64' -and $Certificates.Count -ne 1) { throw 'Choose one certificate for DER export.' }
+    $bundle = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+    try {
+        foreach ($row in $Certificates) {
+            $base64 = $row.Pem -replace '-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s',''
+            $der = [Convert]::FromBase64String($base64)
+            if ($Format -eq 'der') { return ,$der }
+            if ($Format -eq 'base64') { return ,([Text.Encoding]::ASCII.GetBytes("$base64`n")) }
+            $bundle.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new($der)) | Out-Null
+        }
+        if ($Format -eq 'pkcs7') { return ,($bundle.Export('Pkcs7')) }
+        if ($Format -eq 'pkcs12') { return ,($bundle.Export('Pfx', '')) }
+    } finally { foreach ($cert in $bundle) { $cert.Dispose() } }
 }
 
 function Get-TlsInspectorLocalView {
     param ([string]$ComputerName, [string]$ServerName, [int]$Port, [int]$TimeoutMs, [int]$ExpiryWarningDays,
         [bool]$FetchIssuers, [Threading.CancellationToken]$StopToken)
 
-    $executable = Get-TlsInspectorOpenSsl
-    $address = $null
-    $isIpName = [Net.IPAddress]::TryParse($ServerName, [ref]$address)
-    $endpoint = if ($ComputerName.Contains(':')) { "[$ComputerName]:$Port" } else { "${ComputerName}:$Port" }
-    $arguments = @('s_client','-connect',$endpoint,'-showcerts','-no_ign_eof')
-    if ($isIpName) { $arguments += '-noservername' } else { $arguments += @('-servername',$ServerName) }
-    $handshake = Invoke-TlsInspectorOpenSsl $executable $arguments '' $TimeoutMs $StopToken
-    $wire = [regex]::Match($handshake.Output, '(?ms)^Certificate chain\r?\n(.+?)^---\r?$')
-    $blocks = [regex]::Matches($wire.Groups[1].Value, '(?s)-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----')
-    if (!$blocks.Count) { throw ('TLS handshake returned no certificates. ' + (ConvertTo-TlsInspectorText $handshake.Error.Trim())) }
-
-    $negotiated = [regex]::Match($handshake.Output, '(?m)^(?:New|Reused), ([\w.]+), Cipher is ([\w-]+)')
-    $connected = [regex]::Match($handshake.Error, '(?m)^Connecting to ([a-fA-F0-9:.%]+)\s*$')
+    $namespace = Initialize-TlsInspector
+    $handshakeType = "$namespace.Handshake" -as [type]
+    $detailType = "$namespace.CertificateDetail" -as [type]
+    $handshake = $handshakeType::Inspect($ComputerName, $ServerName, $Port, $TimeoutMs, $StopToken)
+    $endpoint = if ($ComputerName.Contains(':')) { "[$ComputerName]:$Port" } else { "$($ComputerName):$Port" }
     $certificates = [Collections.Generic.List[Security.Cryptography.X509Certificates.X509Certificate2]]::new()
-    $presentedPositions = @{}
     $rows = [Collections.Generic.List[object]]::new()
     $findings = [Collections.Generic.List[object]]::new()
     $now = [datetime]::UtcNow
     $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new($handshake.Leaf)
     try {
-        foreach ($block in $blocks) {
-            $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($block.Groups[1].Value))
-            $certificates.Add($cert)
-            $presentedPositions[$cert.Thumbprint] = @($presentedPositions[$cert.Thumbprint] | Where-Object { $null -ne $_ }) + $certificates.Count
+        foreach ($der in $handshake.IssuerCandidates) {
+            $certificates.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new($der))
         }
-        $leaf = $certificates[0]
+        $presented = $null -ne $handshake.Presented
         $policy = $chain.ChainPolicy
         $policy.RevocationMode = 'NoCheck'
         $policy.UrlRetrievalTimeout = [timespan]::FromMilliseconds($TimeoutMs)
         $policy.VerificationTime = $now
         $policy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1')) | Out-Null
-        for ($i = 1; $i -lt $certificates.Count; $i++) { [void]$policy.ExtraStore.Add($certificates[$i]) }
+        foreach ($cert in $certificates) {
+            if ($cert.Thumbprint -ne $leaf.Thumbprint) { [void]$policy.ExtraStore.Add($cert) }
+        }
 
         $trusted = $null
         if ($policy.PSObject.Properties['DisableCertificateDownloads']) {
@@ -27385,70 +27527,82 @@ function Get-TlsInspectorLocalView {
             $trusted = $chain.Build($leaf)
             if ($FetchIssuers -and @($chain.ChainStatus | Where-Object { $_.Status -band [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain }).Count) {
                 $StopToken.ThrowIfCancellationRequested()
+                foreach ($element in $chain.ChainElements) { $element.Certificate.Dispose() }
                 $policy.DisableCertificateDownloads = $false
                 $trusted = $chain.Build($leaf)
             }
         } elseif ($FetchIssuers) { $trusted = $chain.Build($leaf) }
         else { $findings.Add(@{ Severity = 'Warning'; Message = 'Offline trust validation requires PowerShell 7.1 or later. Enable issuer downloads to use platform validation on this runtime.' }) }
 
-        $onPath = @{}
         $chainStatus = @($chain.ChainStatus | ForEach-Object { [string]$_.Status })
-        for ($i = 0; $i -lt $chain.ChainElements.Count; $i++) {
+        $onPath = @{}
+        $pathRows = @(for ($i = 0; $i -lt $chain.ChainElements.Count; $i++) {
             $element = $chain.ChainElements[$i]
             $cert = $element.Certificate
-            $row = Get-TlsInspectorCertificate $cert $executable $TimeoutMs $StopToken $now $ExpiryWarningDays @($element.ChainElementStatus | ForEach-Object { [string]$_.Status })
-            $onPath[$cert.Thumbprint] = $row
+            $row = Get-TlsInspectorCertificate $cert $detailType $now $ExpiryWarningDays @($element.ChainElementStatus | ForEach-Object { [string]$_.Status })
             $row.PathPosition = $i + 1
-            $isLast = $i -eq $chain.ChainElements.Count - 1
             $selfIssued = [Convert]::ToBase64String($cert.SubjectName.RawData) -ceq [Convert]::ToBase64String($cert.IssuerName.RawData)
-            $anchor = $isLast -and ($trusted -or ($selfIssued -and 'PartialChain' -notin $chainStatus))
+            $anchor = $i -eq $chain.ChainElements.Count - 1 -and ($trusted -or ($selfIssued -and 'PartialChain' -notin $chainStatus))
             $row.Role = if ($i -eq 0) { 'Leaf' } elseif ($anchor) { 'Root' } else { 'Intermediate' }
-            $row.Source = if ($presentedPositions.ContainsKey($cert.Thumbprint)) { 'Presented' }
-                elseif ($anchor) { 'Local root' } else { 'Missing from handshake' }
+            $row.Source = if (!$presented) { 'Trust path' } elseif ($anchor) { 'Local root' } else { 'Missing from handshake' }
+            $onPath[$cert.Thumbprint] = $row
+            $row
+        })
+        $leafRow = $onPath[$leaf.Thumbprint]
+        if ($presented) {
+            for ($i = 0; $i -lt $certificates.Count; $i++) {
+                $cert = $certificates[$i]
+                $row = $onPath[$cert.Thumbprint]
+                if (!$row -or $row.PresentedPosition) {
+                    $row = Get-TlsInspectorCertificate $cert $detailType $now $ExpiryWarningDays @()
+                    $row.Role = if ($i -eq 0) { 'Leaf' } else { 'Extra certificate' }
+                }
+                $row.Source = 'Presented'
+                $row.PresentedPosition = @($i + 1)
+                $rows.Add($row)
+            }
+            $leafRow = $rows[0]
+        } elseif (!$leafRow) {
+            $leafRow = Get-TlsInspectorCertificate $leaf $detailType $now $ExpiryWarningDays @()
+            $leafRow.Role = 'Leaf'
+            $leafRow.Source = 'Peer leaf'
+            $rows.Add($leafRow)
+        }
+        foreach ($row in $pathRows) {
+            if ($row.Source -eq 'Presented') { continue }
             if ($row.Source -eq 'Missing from handshake') {
                 $findings.Add(@{ Severity = 'Warning'; Message = "The server omitted $($row.Name). The local chain builder supplied this intermediate." })
             }
             $rows.Add($row)
         }
-        foreach ($cert in $certificates) {
-            if ($onPath.ContainsKey($cert.Thumbprint)) { continue }
-            $row = Get-TlsInspectorCertificate $cert $executable $TimeoutMs $StopToken $now $ExpiryWarningDays @()
-            $row.Source = 'Presented'
-            $row.Role = if ($cert -eq $leaf) { 'Leaf' } else { 'Extra certificate' }
-            $onPath[$cert.Thumbprint] = $row
-            $rows.Add($row)
-        }
-        foreach ($cert in $certificates) { $onPath[$cert.Thumbprint].PresentedPosition = $presentedPositions[$cert.Thumbprint] }
-        $leafRow = $onPath[$leaf.Thumbprint]
-        if ($leaf.PSObject.Methods['MatchesHostname']) {
-            $nameMatches = $leaf.MatchesHostname($ServerName, $true, $false)
-        } else {
-            $check = if ($isIpName) { '-checkip' } else { '-checkhost' }
-            $nameCheck = Invoke-TlsInspectorOpenSsl $executable @('x509','-noout',$check,$ServerName) $leafRow.Pem $TimeoutMs $StopToken
-            $nameMatches = $nameCheck.ExitCode -eq 0 -and $nameCheck.Output -match 'does match certificate'
-        }
-        if (!$nameMatches) { $findings.Add(@{ Severity = 'Error'; Message = "The leaf certificate does not cover $ServerName." }) }
+
+        $nameMatches = if ($leaf.PSObject.Methods['MatchesHostname']) { $leaf.MatchesHostname($ServerName, $true, $false) }
+            else { $detailType::MatchesName($leaf, $ServerName) }
+        if ($nameMatches -eq $false) { $findings.Add(@{ Severity = 'Error'; Message = "The leaf certificate does not cover $ServerName." }) }
         if ('PartialChain' -in $chainStatus) {
-            $last = $rows[$chain.ChainElements.Count - 1]
-            $findings.Add(@{ Severity = 'Error'; Message = "Could not find the issuer $($last.Issuer) needed to complete the path." })
+            $findings.Add(@{ Severity = 'Error'; Message = "Could not find the issuer $($pathRows[-1].Issuer) needed to complete the path." })
         }
         if ('UntrustedRoot' -in $chainStatus) { $findings.Add(@{ Severity = 'Error'; Message = 'The path ends at a root this machine does not trust.' }) }
-        if ($negotiated.Groups[1].Value -in 'SSLv3','TLSv1','TLSv1.1' -or $negotiated.Groups[2].Value -match 'RC4|3DES|(^|-)NULL(-|$)|EXPORT') {
+        if ($handshake.Protocol -in 'SSLv3','TLSv1','TLSv1.1' -or $handshake.CipherSuite -match 'RC4|3DES|(^|[_-])NULL([_-]|$)|EXPORT') {
             $findings.Add(@{ Severity = 'Warning'; Message = 'The connection negotiated an obsolete TLS version or cipher.' })
         }
-        $handshakeSucceeded = $negotiated.Success -and $negotiated.Groups[2].Value -ne 'NONE' -and $handshake.ExitCode -eq 0
-        if (!$handshakeSucceeded) {
-            $findings.Add(@{ Severity = 'Warning'; Message = 'OpenSSL reported an incomplete or unclean TLS exchange. The peer certificates were captured.' })
+        if ($handshake.CaptureError) {
+            $findings.Add(@{ Severity = 'Warning'; Message = "The peer certificate list is unavailable. $($handshake.CaptureError)" })
+        }
+        if (!$handshake.Succeeded) {
+            $findings.Add(@{ Severity = 'Warning'; Message = "The TLS exchange ended before authentication completed. $($handshake.Error)" })
         }
         [pscustomobject]@{
-            Endpoint = $endpoint; Address = $connected.Groups[1].Value; ServerName = $ServerName
-            Protocol = $negotiated.Groups[1].Value; CipherSuite = $negotiated.Groups[2].Value; HandshakeSucceeded = $handshakeSucceeded
+            Endpoint = $endpoint; Address = $handshake.Address; ServerName = $ServerName
+            Protocol = $handshake.Protocol; CipherSuite = $handshake.CipherSuite; HandshakeSucceeded = $handshake.Succeeded
             NameMatches = $nameMatches; Trusted = $trusted; ChainStatus = $chainStatus
-            PresentedCount = $blocks.Count; Certificates = $rows.ToArray(); Leaf = $leafRow; Findings = $findings.ToArray()
+            PresentedCount = if ($presented) { $handshake.Presented.Length }
+            Certificates = $rows.ToArray(); Leaf = $leafRow; Findings = $findings.ToArray()
         }
     } finally {
         foreach ($element in $chain.ChainElements) { $element.Certificate.Dispose() }
         $chain.Dispose()
+        $leaf.Dispose()
         foreach ($cert in $certificates) { $cert.Dispose() }
     }
 }
@@ -27463,7 +27617,7 @@ function Test-TlsInspectorPublicName {
 }
 
 function Get-TlsInspectorExternalView {
-    param ([string]$ServerName, [int]$Port, [int]$TimeoutMs)
+    param ([string]$ServerName, [int]$Port, [int]$TimeoutMs, [int]$ExpiryWarningDays)
 
     if (!(Test-TlsInspectorPublicName $ServerName)) { throw 'The external check requires a public DNS hostname.' }
     $target = [uri]::EscapeDataString("${ServerName}:$Port")
@@ -27473,6 +27627,13 @@ function Get-TlsInspectorExternalView {
     $fingerprint = ([string]$data.fingerprint256 -replace ':','').ToUpperInvariant()
     if ($response.ok -ne $true -or $data.host -ine $ServerName -or $data.port -ne $Port -or $fingerprint -cnotmatch '^[0-9A-F]{64}$') {
         throw 'Domainee did not return a certificate for the requested host and port.'
+    }
+    $validity = Get-TlsInspectorValidity ([datetime]::UtcNow) $data.validFrom $data.validTo $ExpiryWarningDays
+    if ($null -eq $validity.DaysUntilExpiry -and !$validity.Status) {
+        if ($data.expired -eq $true -or $data.daysUntilExpiry -lt 0 -and $null -ne $data.daysUntilExpiry) { $validity.Status = 'Expired' }
+        elseif ($null -ne $data.daysUntilExpiry -and $ExpiryWarningDays -gt 0 -and $data.daysUntilExpiry -lt $ExpiryWarningDays) {
+            $validity.Status = 'ExpiresSoon'
+        }
     }
     $certificates = @(foreach ($cert in $data.chain) {
         [pscustomobject]@{
@@ -27485,7 +27646,8 @@ function Get-TlsInspectorExternalView {
         Provider = 'Domainee'; Endpoint = "${ServerName}:$Port"; Protocol = $data.protocol; CipherSuite = $data.cipher.name
         Authorized = $data.authorized; AuthorizationError = ConvertTo-TlsInspectorText $data.authorizationError
         Name = ConvertTo-TlsInspectorText $data.subject.CN; IssuerName = ConvertTo-TlsInspectorText $data.issuer.CN
-        DaysUntilExpiry = $data.daysUntilExpiry; ValidFrom = $data.validFrom; ValidTo = $data.validTo
+        DaysUntilExpiry = $validity.DaysUntilExpiry ?? $data.daysUntilExpiry; ValidityStatus = $validity.Status
+        ValidFrom = $data.validFrom; ValidTo = $data.validTo
         Fingerprint = $fingerprint; SubjectAltNames = @($data.altNames | ForEach-Object { ConvertTo-TlsInspectorText $_ })
         Certificates = $certificates
     }
@@ -27496,13 +27658,17 @@ function Get-TlsCertificate {
     .SYNOPSIS
     Inspects the certificates presented by a TLS server and reconstructs its trust path.
     .DESCRIPTION
-    Connects with OpenSSL and records the server's certificate list positions. Checks the name and
+    Connects to a TLS server and records the server's certificate list positions. Checks the name and
     builds a path against this machine's trust store. Use the Local.Certificates property
-    for certificate fields, PEM, and OpenSSL text. Revocation is not checked.
+    for certificate fields, PEM, and readable X.509 details. Revocation is not checked.
     .PARAMETER ComputerName
-    DNS hostname or IP address to connect to.
+    DNS hostname, IP address, host:port, or direct TLS URL. Use brackets around IPv6 with a port.
     .PARAMETER Port
-    TCP port for TLS from the first byte. Defaults to 443.
+    TCP port for TLS from the first byte. Defaults to the URL scheme's port, or 443.
+    .PARAMETER LiteralPath
+    Inspect certificates in a local PEM, DER, base64 DER, PKCS#7, or PKCS#12 file.
+    .PARAMETER Password
+    Password for a local PKCS#12 file. Supply a SecureString.
     .PARAMETER ServerName
     DNS name to send as SNI and use for certificate validation. Defaults to ComputerName.
     .PARAMETER FetchIssuers
@@ -27512,22 +27678,31 @@ function Get-TlsCertificate {
     .EXAMPLE
     Get-TlsCertificate example.org -External
     .EXAMPLE
-    (Get-TlsCertificate 192.0.2.5 -Port 8443 -ServerName app.example.org).Local.Certificates[0].OpenSslText
+    (Get-TlsCertificate 192.0.2.5 -Port 8443 -ServerName app.example.org).Local.Certificates[0].CertificateText
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Server')]
     param (
-        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string]$ComputerName,
-        [ValidateRange(1, 65535)][int]$Port = 443,
-        [string]$ServerName,
+        [Parameter(Mandatory, Position = 0, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$ComputerName,
+        [Parameter(ParameterSetName = 'Server')][ValidateRange(1, 65535)][int]$Port,
+        [Parameter(ParameterSetName = 'Server')][string]$ServerName,
+        [Parameter(Mandatory, ParameterSetName = 'File')][ValidateNotNullOrEmpty()][string]$LiteralPath,
+        [Parameter(ParameterSetName = 'File')][Security.SecureString]$Password,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
         [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
-        [switch]$FetchIssuers,
-        [switch]$External,
+        [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
+        [Parameter(ParameterSetName = 'Server')][switch]$External,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
     $ErrorActionPreference = 'Stop'
-    $ComputerName = Resolve-TlsInspectorHost $ComputerName
+    if ($PSCmdlet.ParameterSetName -eq 'File') {
+        $item = Get-Item -LiteralPath $LiteralPath
+        if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
+        return Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
+    }
+    $endpoint = Resolve-TlsInspectorEndpoint $ComputerName $Port
+    $ComputerName = $endpoint.ComputerName
+    $Port = $endpoint.Port
     $ServerName = if ($ServerName) { Resolve-TlsInspectorHost $ServerName } else { $ComputerName }
     $report = [pscustomobject]@{
         PSTypeName = 'NetworkTools.TlsCertificateReport'; ComputerName = $ComputerName; Port = $Port; ServerName = $ServerName
@@ -27537,7 +27712,7 @@ function Get-TlsCertificate {
     catch { $StopToken.ThrowIfCancellationRequested(); $report.LocalError = $_.Exception.Message }
     if ($External) {
         $StopToken.ThrowIfCancellationRequested()
-        try { $report.External = Get-TlsInspectorExternalView $ServerName $Port $TimeoutMs }
+        try { $report.External = Get-TlsInspectorExternalView $ServerName $Port $TimeoutMs $ExpiryWarningDays }
         catch { $report.ExternalError = ConvertTo-TlsInspectorText $_.Exception.Message }
         if ($report.Local -and $report.External) {
             $report.Comparison = if ($report.Local.Leaf.Fingerprint -ceq $report.External.Fingerprint) { 'Match' } else { 'Different' }
@@ -27671,6 +27846,15 @@ function Start-NetworkToolsWebUI {
         }
         if ($command -eq 'Restart-NetworkToolsXdpDriver') {
             & $loaded { Restart-NetworkToolsXdpDriver }
+            return
+        }
+        if ($command -eq 'Get-TlsCertificate' -and $arguments.Contains('CertificateData')) {
+            try { & $loaded { param ($settings) Get-TlsInspectorFileReport @settings } $arguments }
+            finally {
+                [Array]::Clear($arguments.CertificateData, 0, $arguments.CertificateData.Length)
+                if ($arguments.Password) { $arguments.Password.Dispose() }
+                $arguments.Clear()
+            }
             return
         }
         if ($command -ne 'Invoke-DnsQuery') {
@@ -27968,6 +28152,28 @@ function Start-NetworkToolsWebUI {
                 }
                 $path = $request.Url.AbsolutePath
                 if ($request.HttpMethod -eq 'GET') {
+                    if ($path -cmatch '^/tools/tls/export/([a-f0-9]{32})/(all|[0-9]{1,3})/(pem|der|base64|pkcs7|pkcs12)$') {
+                        $run = $runs['tls']
+                        if ($run.View.id -cne $Matches[1] -or !$run.View.tls) { $response.StatusCode = 404; continue }
+                        $selection = $Matches[2]
+                        $format = $Matches[3]
+                        $source = $run.View.tls.File ?? $run.View.tls.Local
+                        $certificates = @($source.Certificates)
+                        if (!$certificates.Count -or !$certificates[0]) { $response.StatusCode = 404; continue }
+                        if ($selection -ne 'all') {
+                            $index = [int]$selection
+                            if ($index -ge $certificates.Count) { $response.StatusCode = 404; continue }
+                            $certificates = @($certificates[$index])
+                        }
+                        $payload = Export-TlsInspectorCertificates $certificates $format
+                        $extension = @{ pem = 'pem'; der = 'der'; base64 = 'b64'; pkcs7 = 'p7b'; pkcs12 = 'p12' }[$format]
+                        $name = if ($selection -eq 'all') { 'certificates' } else { "certificate-$($index + 1)" }
+                        $response.ContentType = 'application/octet-stream'
+                        $response.Headers['Content-Disposition'] = "attachment; filename=$name.$extension"
+                        $response.ContentLength64 = $payload.Length
+                        $response.OutputStream.Write($payload, 0, $payload.Length)
+                        continue
+                    }
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
                         $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1'
@@ -28407,14 +28613,22 @@ function Start-NetworkToolsWebUI {
                             $response.StatusCode = 409
                             continue
                         }
-                        $bodyLimit = if ($id -eq 'dnsserver') { 1600000 } else { 16384 }
+                        $bodyLimit = switch ($id) {
+                            'dnsserver' { 1600000 }
+                            'tls' { 2808000 }
+                            default { 16384 }
+                        }
                         if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt $bodyLimit) { $response.StatusCode = 400; continue }
                         $reader = [IO.StreamReader]::new($request.InputStream,[Text.Encoding]::UTF8)
                         try {
                             $read = $reader.ReadToEndAsync()
                             if (!$read.Wait(2000)) { $response.StatusCode = 408; continue }
-                            $argsMap = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 4
-                        } finally { $reader.Dispose() }
+                            try { $argsMap = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 4 }
+                            catch {
+                                if ($id -eq 'tls') { throw 'Invalid certificate inspection request.' }
+                                throw
+                            }
+                        } finally { $reader.Dispose(); $read = $null }
                         if ($argsMap -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
                         if ($action -eq 'apply') {
                             $baseRevision = $argsMap.BaseRevision
@@ -28431,6 +28645,10 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('BaseRevision')
                         }
                         foreach ($key in $argsMap.Keys) {
+                            if ($id -eq 'tls' -and $key -ceq 'FileName') {
+                                if ($argsMap[$key] -isnot [string]) { throw 'Invalid certificate filename.' }
+                                continue
+                            }
                             if ($key -cnotin $tool.fields -and $key -cnotin $tool.legacyFields) { throw "Unknown field: $key" }
                             $field = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
                             $v = $argsMap[$key]
@@ -28442,6 +28660,26 @@ function Start-NetworkToolsWebUI {
                             }
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
+                        $tlsFile = $false
+                        if ($id -eq 'tls') {
+                            $tlsFile = $argsMap.TlsSource -ceq 'Local file'
+                            if ($tlsFile) {
+                                if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password' }).Count -or
+                                    !$argsMap.CertificateData -or $argsMap.CertificateData.Length -gt 2796204 -or
+                                    !$argsMap.FileName -or $argsMap.FileName.Length -gt 255 -or $argsMap.Password.Length -gt 1024) {
+                                    throw 'Choose a certificate file up to 2 MiB and enter its password if needed.'
+                                }
+                                try { $argsMap.CertificateData = [Convert]::FromBase64String($argsMap.CertificateData) }
+                                catch { throw 'Invalid certificate file data.' }
+                                $argsMap.FileName = ConvertTo-TlsInspectorText ([IO.Path]::GetFileName($argsMap.FileName.Replace('\','/')))
+                                if ($argsMap.Password) { $argsMap.Password = ConvertTo-SecureString -String $argsMap.Password -AsPlainText -Force }
+                                else { [void]$argsMap.Remove('Password') }
+                            } elseif (($argsMap.TlsSource -and $argsMap.TlsSource -cne 'Server') -or !$argsMap.ComputerName -or
+                                $argsMap.Contains('CertificateData') -or $argsMap.Contains('FileName') -or $argsMap.Contains('Password')) {
+                                throw 'Enter a server address or choose a local certificate file.'
+                            }
+                            [void]$argsMap.Remove('TlsSource')
+                        }
                         if ($id -eq 'dhcp' -and $argsMap.UseEthernet -and $argsMap.UseNpcap) {
                             throw 'Choose one DHCP Ethernet transport.'
                         }
@@ -28553,7 +28791,8 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
-                        if ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
+                        if ($tlsFile) { $settings.TlsSource = 'Local file' }
+                        elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
@@ -28593,6 +28832,10 @@ function Start-NetworkToolsWebUI {
                         catch {
                             if ($stopSource) { $stopSource.Dispose() }
                             if ($sendEarly) { $sendEarly.Dispose() }
+                            if ($tlsFile) {
+                                [Array]::Clear($argsMap.CertificateData, 0, $argsMap.CertificateData.Length)
+                                if ($argsMap.Password) { $argsMap.Password.Dispose() }
+                            }
                             throw
                         }
                         $runs[$runKey] = @{
@@ -28633,6 +28876,9 @@ function Start-NetworkToolsWebUI {
                     $response.OutputStream.Write($body,0,$body.Length)
                 } catch {}
             } finally {
+                $argsMap = $null
+                $workerArgs = $null
+                $v = $null
                 if (!$isStream) { try { $response.Close() } catch {} }
             }
         }
