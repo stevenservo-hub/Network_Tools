@@ -91,6 +91,7 @@ const forms = new Map();
 const rowFilters = new Map();
 const navLinks = new Map();
 let monitorView, discoveryView;
+let certificateTools;
 const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[], submitting:false, awaiting:false, stopping:false, error:''};
 const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.id === tftpClient.id);
 const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
@@ -1148,6 +1149,10 @@ function renderScanLimits(form) {
 }
 function controls() {
     if (!tool) return;
+    if (tool.id === 'certificate-tools') {
+        certificateTools.setOnline(online);
+        return;
+    }
     const form = byId('settings');
     const [start,stop,extra] = form.querySelectorAll('.actions > button');
     form.querySelectorAll('[data-path-browse]').forEach(button => { button.disabled = !online; });
@@ -1227,6 +1232,23 @@ async function elevateWebTool(id,status) {
 }
 function openTool() {
     tool = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
+    const certificates = tool.id === 'certificate-tools';
+    if (certificates && !certificateTools) certificateTools = createCertificateTools(byId('certificate-tools-panel'));
+    certificateTools?.setActive(certificates);
+    byId('tool-workspace').hidden = certificates;
+    byId('title').textContent = tool.title;
+    setText(byId('tool-description'),tool.description);
+    document.title = tool.title + ' · Network Tools';
+    byId('command').textContent = tool.command || '';
+    byId('command').parentElement.hidden = !tool.command;
+    byId('state').hidden = certificates;
+    if (certificates) {
+        byId('tool-hint').hidden = true;
+        byId('tool-content').inert = false;
+        byId('dhcp-access').hidden = true;
+        renderNav(); renderTabs(); controls();
+        return;
+    }
     const resultCard = byId('results').closest('.output');
     const dnsServer = tool.id === 'dnsserver';
     resultCard.hidden = dnsServer;
@@ -1234,10 +1256,6 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('title').textContent = tool.title;
-    setText(byId('tool-description'),tool.description);
-    document.title = tool.title + ' · Network Tools';
-    byId('command').textContent = tool.command;
     byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
@@ -2376,6 +2394,7 @@ function appendTlsHandshakeReport(panel,report,runId) {
 }
 
 function render() {
+    if (tool.id === 'certificate-tools') return;
     const box = byId('results'), run = runs[activeSlot()];
     const scanProgress = byId('scan-progress');
     const progress = tool.id !== 'scan' || !running(run) ? '' : run.status === 'Stopping' ? 'Stopping…' : 'Scanning…';
