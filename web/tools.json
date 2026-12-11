@@ -798,7 +798,7 @@
       "id": "stimulus",
       "title": "UDP stimulus",
       "command": "Send-Stimulus",
-      "description": "Send UDP broadcasts to port 9 from a local IPv4 address.",
+      "description": "Send UDP broadcast stimulus from a selected local IPv4 address and source port.",
       "group": "Utilities",
       "action": "Send packets",
       "fields": [
