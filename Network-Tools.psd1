@@ -1,17 +1,17 @@
 @{
     RootModule = 'Network-Tools.psm1'
-    ModuleVersion = '1.3.1'
+    ModuleVersion = '1.4.0'
     GUID = 'f8fceb5b-c4b5-4702-b622-08561fcb6b39'
     Author = 'Network Engineering Tools, Ryan Gubele'
     CompanyName = 'Community'
     Description = @'
-Network Tools 1.3.1 is a PowerShell 7 toolkit for network engineers on Windows and Linux.
+Network Tools 1.4.0 is a PowerShell 7 toolkit for network engineers on Windows and Linux.
 
 Measure network bandwidth with Invoke-BandwidthTest (Invoke-BWTest), including bidirectional TCP or UDP throughput, packet loss, round-trip time, jitter, and optional SVG and CSV recordings. Test against Network Tools, iperf3, iperf2, and MikroTik btest peers. Thank you to Ryan Gubele (https://github.com/ryangubele) for writing the network bandwidth test.
 
 Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
 
-Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast traffic with Send-Stimulus.
+Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast stimulus from a selected local IPv4 address and source port with Send-Stimulus.
 
 Find local devices and services with Invoke-DiscoveryListener. Announce this host with Send-DiscoveryAdvertisement.
 
@@ -69,7 +69,7 @@ Inspect TLS certificates with Get-TlsCertificate and calculate IPv4 subnet detai
         PSData = @{
             Tags = @('Networking', 'NetworkEngineering', 'NetworkTools', 'CIDR', 'Ping', 'Discovery', 'TCP', 'MAC', 'OUI', 'SNMP', 'DNS', 'Bandwidth', 'PowerShell')
             LicenseUri = 'https://opensource.org/licenses/MIT'
-            ReleaseNotes = 'Simplifies the subnet calculator to one address field supporting CIDR prefixes and dotted subnet masks.'
+            ReleaseNotes = 'Adds the 1.4.0 release with corrected Send-Stimulus Web UI and gallery descriptions for its configurable local source port.'
         }
     }
 }
