@@ -3654,10 +3654,11 @@ function fitLists() {
         const table = list.classList.contains('scroll') && list.querySelector('table');
         // Many tables are rebuilt on each update, so their buttons are kept by tool tab and position.
         const key = table && results.contains(list) ? slot + '/' + tables++ : null;
-        const panel = list.closest('.trace-panel');
+        const panel = list.closest('.trace-panel,.trace-readings');
         const live = panel ? 'live' in panel.dataset : running(runs[slot]);
         // Each limit is more than the short box can show, so the button always has rows to reveal.
-        const long = (table ? table.rows.length : list.children.length) > (!live ? 100 : table ? 25 : 8);
+        const rows = table ? table.rows.length - (table.tHead?.rows.length || 0) : list.children.length;
+        const long = rows > (!live ? 100 : table ? 25 : 8);
         let toggle = key ? rowToggles.get(key) : list.rowToggle;
         if (long && !toggle) {
             toggle = createRowToggle();

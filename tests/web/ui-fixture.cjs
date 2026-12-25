@@ -1474,16 +1474,25 @@ async function testTraceroute({find, update, window, catalog, clipboard, agentUp
     const beforeStream = calls.length;
     const nav = find('#nav a[href="#traceroute"]');
     const incoming = {id:'C',key:peerKey,endpoint:'192.0.2.3',status:'Awaiting approval',traces:[]};
-    const live = {id:'test-local',target:destination,state:'Running',rows:[gap,{...final,LastMs:47}]};
+    const live = {id:'test-local',target:destination,state:'Running',rows:[
+        ...Array.from({length:29},(_,i) => ({...gap,Hop:i+1})),
+        {...final,Hop:30,LastMs:47}
+    ]};
     pushTrace({revision:1,key:localKey,peers:[incoming],locals:[live]},{running:true,waiting:1});
     assert.ok(nav.hasAttribute('data-running'));
     assert.equal(nav.dataset.waiting,'1');
     assert.match(find('#trace-requests').textContent,/Review pairing/);
     assert.match(find('#trace-local table').textContent,/47/);
     assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Running/);
+    await flush();
+    assert.ok(find('#trace-local .scroll').classList.contains('compact'));
+    assert.equal(find('#trace-local .show-rows').textContent,'Show all rows');
     pushTrace({revision:2,peers:[],locals:[{...live,state:'Stopped',canClose:true}]},{running:false,waiting:0});
     assert.equal(nav.dataset.waiting,undefined);
     assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Stopped/);
+    await flush();
+    assert.equal(find('#trace-local .scroll').classList.contains('compact'),false);
+    assert.equal(find('#trace-local .show-rows'),null);
     await new Promise(resolve => setTimeout(resolve,2300));
     assert.equal(calls.length,beforeStream,'Events and idle time must not poll the workspace');
     events.onmessage({data:JSON.stringify({reset:true,monitors:[],dnsTabs:[],runs:[
@@ -2235,9 +2244,9 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 show(tool,'Running',60);
                 assert.ok(compact(),tool + ' keeps a longer live table compact');
                 assert.equal(toggle().textContent,'Show all rows');
-                show(tool,'Completed',60);
+                show(tool,'Completed',100);
                 assert.equal(compact() || Boolean(toggle()),false,tool + ' opens a finished table');
-                show(tool,'Completed',150);
+                show(tool,'Completed',101);
                 assert.ok(compact(),tool + ' keeps a finished table of over 100 rows compact');
 
                 toggle().click();
