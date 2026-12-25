@@ -29,6 +29,34 @@ const setup = (html,width) => {
 };
 async function check(html, scripts, catalog, help) {
     function assert(condition,message) { if (!condition) throw Error(message); }
+    {
+        const {win,doc,find} = await setup(html.replace('@media print','@media all'),700);
+        const results = find('#results'), root = doc.documentElement;
+        results.style.height = '';
+        results.innerHTML = '<div class="scroll compact"><table><thead><tr><th><button>Name</button></th><th>Value</th></tr></thead><tbody>' +
+            ('<tr><td>port</td><td>' + 'x'.repeat(300) + '</td></tr>').repeat(60) + '</tbody></table></div><button class="show-rows">Show all rows</button>';
+        const display = selector => win.getComputedStyle(find(selector)).display;
+        for (const selector of ['aside','.header-status','.settings','.show-rows']) assert(display(selector) === 'none',selector + ' is printed');
+        const list = find('.scroll'), box = list.getBoundingClientRect();
+        assert(find('table').getBoundingClientRect().bottom <= box.bottom + 1 && box.height > 480,'A printed table is cut off');
+        assert(root.scrollHeight + 1 >= box.bottom,'The printed page is shorter than its table: ' + root.scrollHeight + ' < ' + box.bottom);
+        assert(root.scrollWidth === root.clientWidth,'A printed table is wider than the page');
+        assert(win.getComputedStyle(root).backgroundColor === 'rgb(255, 255, 255)','The printed page is not white');
+        // Chrome doesn't repeat headings on each page when they hold a button box.
+        assert(display('th button') === 'contents','Sortable headings keep their button box');
+        find('.workspace').classList.add('dns-server-workspace');
+        assert(display('.settings') !== 'none','The DNS server prints without its form');
+
+        results.innerHTML = '<div class="snmp-browser"><section class="snmp-pins"><ul><li>' +
+            '<span class="copy-value"><code>Pinned object</code></span><span class="copy-value"><code>' +
+            'v'.repeat(300) + '</code></span></li></ul></section><table><tbody><tr><td>' +
+            '<button class="snmp-toggle">SNMP branch</button></td></tr></tbody></table></div>';
+        const label = doc.createRange();
+        label.selectNodeContents(find('.snmp-toggle'));
+        assert(label.getBoundingClientRect().width > 0,'A printed SNMP branch label is hidden');
+        const reading = find('.snmp-pins .copy-value:nth-child(2) code');
+        assert(reading.clientHeight > 20 && reading.scrollWidth <= reading.clientWidth + 1,'A printed pinned SNMP value is cut off');
+    }
     for (const width of [1100,320]) {
         const {win,doc,find} = await setup(html,width);
         const root = doc.documentElement, header = find('header'), nav = find('#nav'), toggle = find('#nav-toggle');

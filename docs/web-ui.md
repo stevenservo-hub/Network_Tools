@@ -29,6 +29,8 @@ Each tool has its own form, results, and Stop button. A scan can discover hosts 
 
 A finished result shows every row, so your browser's full-page screenshot includes all of it. A table that is still growing or has more than 100 rows scrolls in a shorter box. Select **Show all rows** below it to open it, including before a screenshot.
 
+Your browser's print command prints the results without the controls, as dark text on white, and includes every row. Use landscape for wide tables. For the DNS server and certificate tools, it prints the form.
+
 Each file you download has the UTC date and time in its name, such as `discovery-inventory-2026-12-24T18-30-05-123Z.csv`, so you can tell repeated downloads apart. When the web UI or your browser asks where to save a file, you choose the name.
 
 ### Toolkit Help

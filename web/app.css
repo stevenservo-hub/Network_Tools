@@ -682,3 +682,32 @@ table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;font
 .syslog-rate[data-level="red"]{accent-color:#ff6363}
 .syslog-log td:first-child{white-space:normal;overflow-wrap:anywhere;min-width:15ch;max-width:18ch}
 .syslog-log td:nth-child(4),.syslog-log td:last-child{min-width:32ch;max-width:65ch;white-space:pre-wrap;overflow-wrap:anywhere}
+/* Print the results as dark text on white, without the controls. */
+@media print{
+    :root{color-scheme:light;--page:#fff;--rail:#fff;--surface:#fff;--line:#b6c4ce;--sub:#465667;--ink:#182737;--accent:#09647e;--positive:#067251;--pending:#954700;--error:#9d1631;font-size:11px}
+    #trace-comparison{--violet:#7a35b5}
+    body,.layout,.workspace{display:block;min-height:0;background:none}
+    header{display:block;padding:0 0 8px}
+    .heading,main{padding:0}
+    .header-status,.layout>aside,#tool-tabs,#trace-modes,#trace-requests,#trace-tabs,.trace-timeline,.filterbar,.downloads,.access-overlay,
+    .workspace:not(.dns-server-workspace)>.settings,button:not(th button,.snmp-toggle),.snmp-browser input[type=checkbox],
+    .help-text,.license-help,.copy-notice,dialog{display:none!important}
+    .result-sort-indicator,.scan-sort-indicator{display:none}
+    .card{margin-top:12px;border:0}
+    .section-head{min-height:0;padding:0 0 6px}
+    main *{color:var(--ink)!important}
+    main :not(.monitor-rate-track,.monitor-rate-fill,.ratio-track,.ratio-in,.ntp-legend i){background-color:transparent!important}
+    .monitor-rate-track,.monitor-rate-fill,.ratio-track,.ratio-in,.ntp-legend i{print-color-adjust:exact}
+    .scroll,.wide-table,.trace-path,.discovery-events,.snmp-pins ul,pre{max-height:none!important;overflow:visible!important}
+    .snmp-pins code{overflow:visible;white-space:normal;overflow-wrap:anywhere}
+    .trace-path svg{width:100%;height:auto}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere}
+    table{white-space:normal;font-size:10px}
+    th{position:static!important;font-size:10px}
+    /* Chrome doesn't repeat a heading row that holds a button box. */
+    th button{display:contents!important;white-space:normal!important}
+    .snmp-toggle:not([hidden]){display:contents}
+    th,td{padding:4px!important}
+    td,td *{min-width:0!important;max-width:none!important;overflow-wrap:anywhere;white-space:normal}
+    thead,tr,.tile,.flow,.trace-path,.ntp-chart{break-inside:avoid}
+}
